@@ -1,2 +1,5 @@
 #pragma once
 #define IDI_SHIBAKIT 101
+#define IDR_SETTINGS_HTML 310
+#define IDR_SETTINGS_CSS 311
+#define IDR_SETTINGS_JS 312

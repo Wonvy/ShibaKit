@@ -2,6 +2,12 @@
 
 项目版本以根目录 `CMakeLists.txt` 的 `project(... VERSION ...)` 为准。以下记录已实现的功能；自动测试和本机验证不代表所有 Windows 版本均已完成实机验收。
 
+## 1.9.23 · 2026-12-02
+
+- **设置界面全面升级为 Fluent / Mica WebView2 现代化界面**：采用 Win32 DWM Mica Alt 宿主窗口与透明嵌入式 WebView2 前端重构全部 10 个设置页面（功能总览、目录备注、双击导航、中键定位、桌面盒子外观、快捷搜索、多标签栏、右键菜单、入口管理与通用设置），自动跟随系统强调色、浅色／深色与高对比度主题，支持中文首字母筛选与实时中英文无刷新切换。
+- **极致精简安装包与零外部依赖**：通过 `WebView2LoaderStatic.lib` 静态链接复用系统内置 WebView2 运行时，前端静态资源直接以 `RCDATA` 仅嵌入 `ShibaKit.exe`，不增加任何第三方运行库 DLL 且构建期无需 Node.js。
+- **原生 Win32 界面自动回退与卸载清理**：在未安装 WebView2 运行时、初始化异常或设置环境变量 `SHIBAKIT_SETTINGS_CLASSIC=1` 时无缝回退至经典原生 Win32 设置界面；WebView2 用户数据隔离存放于 `%LOCALAPPDATA%\Programs\ShibaKit\WebView2` 并在卸载时一并清理。
+
 ## 1.9.22 · 2026-11-29
 
 - **项目正式更名为 ShibaKit**：将应用名称、安装包、可执行文件（`ShibaKit.exe`）、资源管理器扩展（`ShibaKitShell.dll`、`ShibaKitNavigation.dll`）、注册表键、计划任务、安装目录及界面文案统一更新为 **ShibaKit**，并指向新的 GitHub 仓库 `Wonvy/ShibaKit` 以发布与检测更新。

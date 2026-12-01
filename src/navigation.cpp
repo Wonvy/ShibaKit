@@ -1,4 +1,6 @@
 #include "navigation.h"
+#include "navigation_internal.h"
+#include "settings_web.h"
 #include "core.h"
 #include "window_position.h"
 #include "resource.h"
@@ -339,7 +341,7 @@ static const wchar_t *pageTitle(SettingsPage page) {
   }
   return lang::text(L"功能总览");
 }
-static UINT selectPageMessage() { return RegisterWindowMessageW(L"ShibaKit.Settings.SelectPage.v1"); }
+UINT selectPageMessage() { return RegisterWindowMessageW(L"ShibaKit.Settings.SelectPage.v1"); }
 static std::unique_ptr<ui::Theme> appearance;
 static constexpr int featuresSubtitle = 37;
 static constexpr int languageChoice = 43, languageExport = 44, languageImport = 45;
@@ -391,7 +393,7 @@ static void updateDesktopGroupsManager() {
   EnableWindow(desktopGroupsManager, desktop_groups::enabled() && boxesChecked);
 }
 
-static void refreshLanguageMenus() {
+void refreshLanguageMenus() {
   for (size_t i = 0; i < std::size(fn::verbs); ++i) {
     auto path = std::wstring(L"Software\\Classes\\Directory\\shell\\") + fn::verbs[i];
     HKEY key = nullptr;
@@ -489,10 +491,16 @@ static UpdateOperation updateOperation = UpdateOperation::Check;
 static std::optional<updater::Release> availableUpdate;
 static std::wstring updateStatus, updatedVersion;
 
-static bool automaticUpdatesEnabled() {
+bool automaticUpdatesEnabled() {
   DWORD enabled = 0, bytes = sizeof(enabled);
   return RegGetValueW(HKEY_CURRENT_USER, configKey, automaticUpdateValue, RRF_RT_REG_DWORD,
                      nullptr, &enabled, &bytes) == ERROR_SUCCESS && enabled == 1;
+}
+
+void setAutomaticUpdatesEnabled(bool enabled) {
+  const DWORD value = enabled ? 1UL : 0UL;
+  if (RegSetKeyValueW(HKEY_CURRENT_USER, configKey, automaticUpdateValue, REG_DWORD, &value, sizeof(value)) != ERROR_SUCCESS)
+    fn::fail(L"无法保存自动更新设置。");
 }
 
 static ULONGLONG updateClock() {
@@ -510,7 +518,16 @@ static bool automaticCheckDue(ULONGLONG now) {
       previous > now || now - previous >= day;
 }
 
-static bool modernInstallation() {
+bool automaticCheckDue() { return automaticCheckDue(updateClock()); }
+
+bool claimAutomaticCheck() {
+  if (!*app::updateRepository || !automaticUpdatesEnabled()) return false;
+  const auto now = updateClock();
+  if (!automaticCheckDue(now)) return false;
+  return RegSetKeyValueW(HKEY_CURRENT_USER, configKey, lastAutomaticCheckValue, REG_QWORD, &now, sizeof(now)) == ERROR_SUCCESS;
+}
+
+bool modernInstallation() {
   UINT32 packageLength = 0;
   if (GetCurrentPackageFullName(&packageLength, nullptr) == ERROR_INSUFFICIENT_BUFFER) return true;
   if (RegGetValueW(HKEY_CURRENT_USER, uninstallKey, L"InstallLocation", RRF_RT_REG_SZ, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
@@ -522,7 +539,7 @@ static bool modernInstallation() {
   return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND;
 }
 
-static bool canInstallAutomatically() {
+bool canInstallAutomatically() {
   if (!automaticUpdatesEnabled() || modernInstallation()) return false;
   wchar_t version[32]{}, command[32768]{};
   DWORD versionBytes = sizeof(version), commandBytes = sizeof(command);
@@ -1022,8 +1039,7 @@ static void paintDesktopGroupsPreview(const DRAWITEMSTRUCT &item) {
   DestroyIcon(stock.hIcon);
 }
 
-static void copyDiagnostics(HWND owner) {
-  const auto text = diagnostics();
+void copyTextToClipboard(HWND owner, const std::wstring &text) {
   auto memory = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
   if (!memory)
     fn::fail(L"无法复制诊断信息");
@@ -1044,6 +1060,10 @@ static void copyDiagnostics(HWND owner) {
     GlobalFree(memory);
     fn::fail(L"无法复制诊断信息");
   }
+}
+
+static void copyDiagnostics(HWND owner) {
+  copyTextToClipboard(owner, diagnostics());
   MessageBoxW(owner, lang::text(L"诊断信息已复制，可粘贴给开发者排查。"), L"ShibaKit", MB_OK | MB_ICONINFORMATION);
 }
 static bool featureEnabledForPage(SettingsPage page) {
@@ -1208,7 +1228,39 @@ static void commitSettings(HWND owner, CommitScope scope) {
   }
 }
 
-static void handleQuickFindMasterToggle(HWND owner, bool wantEnabled) {
+CoreSettingsState readCoreSettings() {
+  CoreSettingsState state;
+  state.notes = notesEnabled();
+  for (int op = 0; op < 3; ++op) state.noteHidden[size_t(op)] = noteCommandHidden(op);
+  state.action = configuredAction();
+  state.preferred = preferredAction();
+  state.quick = quickEnabled();
+  state.dialogs = dialogQuickEnabled();
+  state.elevatedDialogs = elevatedDialogQuickEnabled();
+  state.desktopGroups = desktop_groups::enabled();
+  state.boxStyle = desktop_groups::configuredAppearance();
+  state.quickFind = quick_find::settings();
+  state.tabs = tabsEnabled();
+  state.preferNewTab = preferNewTabEnabled();
+  state.tabsSupported = tabsSupported();
+  state.theme = ui::configuredTheme();
+  state.automaticUpdate = automaticUpdatesEnabled();
+  state.updateConfigured = *app::updateRepository != L'\0';
+  return state;
+}
+
+void applyCoreSettings(bool notes, Action action, Action preferred, bool quick, bool dialogs,
+                       ui::ThemeMode theme, bool tabs, bool preferNewTab,
+                       std::optional<desktop_groups::Appearance> boxStyleOverride,
+                       std::optional<bool> desktopGroupsEnabled) {
+  const auto box = boxStyleOverride.value_or(desktop_groups::configuredAppearance());
+  const bool groups = desktopGroupsEnabled.value_or(desktop_groups::enabled());
+  applySettings(notes, action, preferred, quick, dialogs, theme, tabs, preferNewTab, true,
+      DesktopGroupsSettings{groups, box.glass, box.radius, box.opacity, box.shadow,
+                            box.shadowOpacity, box.shadowBlur, box.shadowOffset});
+}
+
+quick_find::Settings toggleQuickFindMaster(bool wantEnabled) {
   const auto previous = quick_find::settings();
   auto options = previous;
   if (!wantEnabled) {
@@ -1227,19 +1279,26 @@ static void handleQuickFindMasterToggle(HWND owner, bool wantEnabled) {
     options.dialogs = (mask & 8u) != 0;
   }
   const auto error = quick_find::saveSettings(options);
-  if (error != ERROR_SUCCESS) {
+  if (error != ERROR_SUCCESS) fn::fail(L"无法保存快捷搜索设置。", error);
+  return options;
+}
+
+static void handleQuickFindMasterToggle(HWND owner, bool wantEnabled) {
+  const auto previous = quick_find::settings();
+  try {
+    const auto options = toggleQuickFindMaster(wantEnabled);
+    refreshFindSettings(owner);
+    if (IsWindowVisible(owner) && (options.explorer != previous.explorer || options.dialogs != previous.dialogs)) {
+      quick::syncHelper(quick::executable());
+    }
+  } catch (const fn::Error &e) {
+    refreshFindSettings(owner);
+    if (IsWindowVisible(owner))
+      MessageBoxW(owner, e.message.c_str(), L"ShibaKit", MB_OK | MB_ICONERROR);
+  } catch (...) {
     refreshFindSettings(owner);
     if (IsWindowVisible(owner))
       MessageBoxW(owner, lang::text(L"无法保存快捷搜索设置。"), L"ShibaKit", MB_OK | MB_ICONERROR);
-    return;
-  }
-  refreshFindSettings(owner);
-  if (IsWindowVisible(owner) && (options.explorer != previous.explorer || options.dialogs != previous.dialogs)) {
-    try {
-      quick::syncHelper(quick::executable());
-    } catch (const fn::Error &e) {
-      MessageBoxW(owner, e.message.c_str(), L"ShibaKit", MB_OK | MB_ICONERROR);
-    }
   }
 }
 
@@ -2418,6 +2477,11 @@ int settings(HINSTANCE instance, SettingsPage page) {
   if (existing) {
     PostMessageW(existing, selectPageMessage(), static_cast<WPARAM>(page), 0);
     ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(existing); return 0;
+  }
+  wchar_t classicMode[8]{};
+  const DWORD classicLen = GetEnvironmentVariableW(L"SHIBAKIT_SETTINGS_CLASSIC", classicMode, ARRAYSIZE(classicMode));
+  if (!(classicLen > 0 && std::wstring_view(classicMode) == L"1")) {
+    if (auto webResult = settings_web::tryRun(instance, page)) return *webResult;
   }
   activePage = page;
   WNDCLASSW cls{}; cls.lpfnWndProc = contentProc; cls.hInstance = instance;

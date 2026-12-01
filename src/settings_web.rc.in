@@ -1,0 +1,4 @@
+#include "@CMAKE_CURRENT_SOURCE_DIR@/src/resource.h"
+IDR_SETTINGS_HTML RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/src/web_settings/index.html"
+IDR_SETTINGS_CSS RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/src/web_settings/styles.css"
+IDR_SETTINGS_JS RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/src/web_settings/app.js"

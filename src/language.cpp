@@ -186,6 +186,27 @@ std::wstring format(const wchar_t *source, std::initializer_list<std::wstring> v
   }
   return output;
 }
+std::map<std::wstring, std::wstring> translationsMap() {
+  auto &state = cache();
+  std::lock_guard lock(state.mutex);
+  state.refresh(true);
+  std::map<std::wstring, std::wstring> result;
+  for (const auto &[source, english] : translations) {
+    if (state.choice == Choice::Chinese) {
+      result.emplace(source, source);
+      continue;
+    }
+    if (state.choice == Choice::Custom) {
+      auto custom = state.pack.messages.find(key(source));
+      if (custom != state.pack.messages.end() && !custom->second.empty()) {
+        result.emplace(source, custom->second);
+        continue;
+      }
+    }
+    result.emplace(source, english);
+  }
+  return result;
+}
 Settings settings() {
   auto &state = cache(); std::lock_guard lock(state.mutex); state.refresh(true);
   return {state.choice, state.pack.name};

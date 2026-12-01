@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ShibaKit Settings</title>
+  <link rel="stylesheet" href="https://shibakit.local/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <aside id="sidebar" class="sidebar" aria-label="Navigation">
+      <div class="brand">
+        <img id="brandIcon" class="brand-icon" src="https://shibakit.local/app-icon.png" alt="ShibaKit">
+        <div class="brand-text">
+          <div class="brand-title">ShibaKit</div>
+          <div id="brandSub" class="brand-sub"></div>
+        </div>
+      </div>
+      <nav id="navList" class="nav-list" role="tablist" aria-orientation="vertical"></nav>
+      <div class="sidebar-footer">
+        <div id="versionText" class="version-text"></div>
+        <button id="updateTrigger" class="update-btn" type="button">
+          <span class="update-dot" id="updateDot"></span>
+          <span id="updateBtnLabel"></span>
+        </button>
+      </div>
+      <div id="sidebarSplitter" class="sidebar-splitter" role="separator" aria-orientation="vertical"></div>
+    </aside>
+
+    <main id="stage" class="stage">
+      <header id="pageHeader" class="page-header">
+        <div class="page-header-text">
+          <h1 id="pageTitle" class="page-title"></h1>
+          <p id="pageSubtitle" class="page-subtitle"></p>
+        </div>
+        <div id="pageHeaderActions" class="page-header-actions"></div>
+      </header>
+      <section id="pageContent" class="page-content"></section>
+    </main>
+  </div>
+
+  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modalDialog" class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="modalTitle" class="modal-title"></h2>
+        <button id="modalCloseBtn" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/>
+          </svg>
+        </button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFooter" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+
+  <script src="https://shibakit.local/app.js"></script>
+</body>
+</html>

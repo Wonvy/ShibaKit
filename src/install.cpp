@@ -336,6 +336,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
           RemoveDirectoryW(dir.c_str());
         }
       }
+      {
+        std::error_code ec;
+        fn::fs::remove_all(dest / L"WebView2", ec);
+      }
       RemoveDirectoryW((dest / L"Requests").c_str());
       RemoveDirectoryW(dest.c_str());
 #ifdef SHIBAKIT_UNINSTALL_ONLY
