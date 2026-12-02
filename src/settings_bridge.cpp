@@ -1471,6 +1471,7 @@ json::Value Bridge::handle(const std::wstring &method, const json::Value &params
     cmd.extension = normalizeExtension(params.str(L"extension"));
     cmd.mode = parseCommandMode(params.str(L"mode", L"program"));
     cmd.name = params.str(L"name");
+    if (cmd.name.find_first_not_of(L" \t") == std::wstring::npos) cmd.name = L"Preview";
     cmd.program = params.str(L"program");
     cmd.arguments = params.str(L"arguments");
     cmd.directory = params.str(L"directory");

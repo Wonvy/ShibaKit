@@ -1,6 +1,7 @@
 #include "../src/language.h"
 #include "../src/navigation.h"
 #include "../src/navigation_internal.h"
+#include "../src/navigation_registration.h"
 #include "../src/quick_find_settings.h"
 #include "../src/quick_folders.h"
 #include "../src/settings_bridge.h"
@@ -8,6 +9,8 @@
 #include "../src/settings_json.h"
 #include <objbase.h>
 #include <shellapi.h>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -23,6 +26,7 @@ struct IsolatedRegistry {
   HKEY real = nullptr;
   HKEY isolated = nullptr;
   std::wstring path;
+  std::filesystem::path fakeInstallDir;
 
   IsolatedRegistry() {
     GUID token{};
@@ -34,6 +38,18 @@ struct IsolatedRegistry {
               RegCreateKeyExW(real, path.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &isolated, nullptr) == ERROR_SUCCESS &&
               RegOverridePredefKey(HKEY_CURRENT_USER, isolated) == ERROR_SUCCESS,
           "isolate HKCU registry");
+
+    fakeInstallDir = std::filesystem::temp_directory_path() / (std::wstring(L"ShibaKit-WebSettingsTests-") + guidText);
+    std::filesystem::create_directories(fakeInstallDir);
+    {
+      std::ofstream exeFile(fakeInstallDir / L"ShibaKit.exe", std::ios::binary);
+      check(exeFile.good(), "create fake ShibaKit.exe");
+    }
+    const auto inprocKey = std::wstring(navreg::userKey) + L"\\InprocServer32";
+    const auto dllPath = (fakeInstallDir / L"ShibaKitNavigation.dll").native();
+    check(RegSetKeyValueW(HKEY_CURRENT_USER, inprocKey.c_str(), nullptr, REG_SZ, dllPath.c_str(),
+                          static_cast<DWORD>((dllPath.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS,
+          "register fake InprocServer32");
   }
 
   ~IsolatedRegistry() {
@@ -42,6 +58,10 @@ struct IsolatedRegistry {
     if (real) {
       RegDeleteTreeW(real, path.c_str());
       RegCloseKey(real);
+    }
+    if (!fakeInstallDir.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(fakeInstallDir, ec);
     }
   }
 };
@@ -206,6 +226,9 @@ int main() {
     testIconsAndTranslations();
     testBridgeRpc();
     std::cout << "PASS " << checks << " web settings assertions\n";
+  } catch (const fn::Error &e) {
+    std::wcerr << L"FAIL " << checks << L": " << e.message << L"\n";
+    exitCode = 1;
   } catch (const std::exception &e) {
     std::cerr << "FAIL " << checks << ": " << e.what() << "\n";
     exitCode = 1;

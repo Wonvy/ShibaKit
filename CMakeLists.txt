@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ShibaKit VERSION 1.9.23 LANGUAGES CXX RC)
+project(ShibaKit VERSION 1.9.24 LANGUAGES CXX RC)
 set(SHIBAKIT_UPDATE_REPOSITORY "" CACHE STRING "Public GitHub repository for updates (owner/repo)")
 option(SHIBAKIT_WINUI "Build the WinUI 3 desktop-group interface" ON)
 if(SHIBAKIT_UPDATE_REPOSITORY AND NOT SHIBAKIT_UPDATE_REPOSITORY MATCHES "^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$")
@@ -14,6 +14,8 @@ add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/EHsc>")
 add_compile_options("$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Zi>")
 add_link_options("$<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF>")
 configure_file(src/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/ShibaKit.rc" @ONLY)
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/ShibaKit.rc" PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/ShibaKit.ico;${CMAKE_CURRENT_SOURCE_DIR}/third_party/pinyin-data/LICENSE")
 configure_file(src/settings_web.rc.in "${CMAKE_CURRENT_BINARY_DIR}/settings_web.rc" @ONLY)
 set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/settings_web.rc" PROPERTIES
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/web_settings/index.html;${CMAKE_CURRENT_SOURCE_DIR}/src/web_settings/styles.css;${CMAKE_CURRENT_SOURCE_DIR}/src/web_settings/app.js")
