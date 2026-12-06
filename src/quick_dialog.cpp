@@ -1,7 +1,10 @@
 #include "quick_dialog.h"
+#include "quick_dialog_hook_protocol.h"
 #include "language.h"
 #include "quick_folders.h"
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <cwchar>
 #include <optional>
 #include <vector>
@@ -247,8 +250,122 @@ HWND addressControl(HWND target) {
   }, reinterpret_cast<LPARAM>(&search));
   return found;
 }
+
+std::atomic<unsigned> lastMethod{0};
+
+#ifdef QUICK_DIALOG_INPROC_NAVIGATOR
+template <class CurrentPred>
+bool tryNavigateInProcess(HWND target, DWORD pid, DWORD thread, const std::wstring &path, const CurrentPred &) {
+  const bool ok = QUICK_DIALOG_INPROC_NAVIGATOR(target, pid, thread, path);
+  lastMethod.store(ok ? static_cast<unsigned>(hook::Method::FileDialogSetFolder) : 0u, std::memory_order_relaxed);
+  return ok;
 }
+#else
+HMODULE loadDialogHookModule() {
+  static std::atomic<HMODULE> cached{nullptr};
+  if (HMODULE existing = cached.load(std::memory_order_acquire)) return existing;
+  std::wstring exe(32768, L'\0');
+  const DWORD length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+  if (!length || length >= exe.size()) return nullptr;
+  exe.resize(length);
+  const auto slash = exe.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) return nullptr;
+  const std::wstring dllPath = exe.substr(0, slash + 1) + L"ShibaKitNavigation.dll";
+  HMODULE loaded = LoadLibraryExW(dllPath.c_str(), nullptr,
+                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  if (!loaded) return nullptr;
+  HMODULE expected = nullptr;
+  if (!cached.compare_exchange_strong(expected, loaded, std::memory_order_acq_rel)) {
+    FreeLibrary(loaded);
+    return expected;
+  }
+  return loaded;
+}
+
+template <class CurrentPred>
+bool tryNavigateInProcess(HWND target, DWORD pid, DWORD thread, const std::wstring &path,
+                          const CurrentPred &current) {
+  if (!target || !pid || !thread || thread == GetCurrentThreadId() ||
+      path.empty() || path.size() > hook::maxPathChars || path.find(L'\0') != std::wstring::npos) {
+    return false;
+  }
+  if (pid != GetCurrentProcessId()) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    BOOL targetWow64 = FALSE;
+    const BOOL queried = IsWow64Process(process, &targetWow64);
+    CloseHandle(process);
+    if (!queried || targetWow64) return false;
+  }
+
+  HMODULE dll = loadDialogHookModule();
+  if (!dll) return false;
+  const auto hookProc = reinterpret_cast<HOOKPROC>(GetProcAddress(dll, hook::exportName));
+  if (!hookProc) return false;
+
+  static const UINT navMsg = RegisterWindowMessageW(hook::messageName);
+  if (!navMsg) return false;
+
+  static std::atomic<uint32_t> nextToken{0};
+  uint32_t token = ++nextToken;
+  if (!token) token = ++nextToken;
+  const DWORD callerPid = GetCurrentProcessId();
+  const auto name = hook::mappingName(callerPid, token);
+
+  HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                      0, static_cast<DWORD>(sizeof(hook::Payload)), name.c_str());
+  if (!mapping) return false;
+  struct CloseGuard { HANDLE h; ~CloseGuard() { if (h) CloseHandle(h); } } closeGuard{mapping};
+
+  auto *payload = static_cast<hook::Payload *>(
+      MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(hook::Payload)));
+  if (!payload) return false;
+  struct UnmapGuard { void *p; ~UnmapGuard() { if (p) UnmapViewOfFile(p); } } unmapGuard{payload};
+
+  memset(payload, 0, sizeof(*payload));
+  payload->magic = hook::magic;
+  payload->version = hook::version;
+  payload->targetHwnd = static_cast<uint64_t>(reinterpret_cast<UINT_PTR>(target));
+  payload->targetPid = pid;
+  payload->targetThread = thread;
+  payload->hr = static_cast<int32_t>(E_FAIL);
+  payload->pathLength = static_cast<uint32_t>(path.size());
+  memcpy(payload->path, path.c_str(), (path.size() + 1) * sizeof(wchar_t));
+  MemoryBarrier();
+
+  HHOOK hookHandle = SetWindowsHookExW(WH_GETMESSAGE, hookProc, dll, thread);
+  if (!hookHandle) return false;
+  struct UnhookGuard {
+    HHOOK h;
+    HWND target;
+    ~UnhookGuard() {
+      if (h) UnhookWindowsHookEx(h);
+      if (target && IsWindow(target)) PostMessageW(target, WM_NULL, 0, 0);
+    }
+  } unhookGuard{hookHandle, target};
+
+  if (!current()) return false;
+  if (!PostMessageW(target, navMsg, static_cast<WPARAM>(callerPid), static_cast<LPARAM>(token))) return false;
+
+  const ULONGLONG started = GetTickCount64();
+  for (;;) {
+    if (InterlockedCompareExchange(&payload->done, 0, 0) != 0) break;
+    const ULONGLONG elapsed = GetTickCount64() - started;
+    const bool pickedUp = InterlockedCompareExchange(&payload->handled, 0, 0) != 0;
+    if (!pickedUp && (elapsed >= 400 || !current())) break;
+    if (pickedUp && elapsed >= 3000) break;
+    Sleep(2);
+  }
+  const bool ok = InterlockedCompareExchange(&payload->done, 0, 0) != 0 &&
+                  SUCCEEDED(static_cast<HRESULT>(payload->hr));
+  lastMethod.store(ok ? payload->method : 0u, std::memory_order_relaxed);
+  return ok;
+}
+#endif
+}
+unsigned lastInProcessMethod() noexcept { return lastMethod.load(std::memory_order_relaxed); }
 NavigateResult navigate(HWND target, const std::wstring &path, const detail::MenuRequest &request) {
+  lastMethod.store(0u, std::memory_order_relaxed);
   DWORD pid = 0;
   const DWORD thread = GetWindowThreadProcessId(target, &pid);
   auto current = [&] {
@@ -269,6 +386,10 @@ NavigateResult navigate(HWND target, const std::wstring &path, const detail::Men
     return (GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_MENU)) & 0x8000;
   };
   if (modifierPressed()) return NavigateResult::ModifierPressed;
+  // Prefer silent in-process ShellBrowser/IFileDialog navigation when available;
+  // fall back to scoped address-bar / classic control navigation otherwise.
+  if (tryNavigateInProcess(target, pid, thread, path, current)) return NavigateResult::Success;
+  if (!current() || GetForegroundWindow() != target) return NavigateResult::TargetChanged;
   const HWND address = addressControl(target);
   HWND edit = nullptr;
   auto waitForAddress = [&]() {

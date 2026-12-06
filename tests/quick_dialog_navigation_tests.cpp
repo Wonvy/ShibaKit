@@ -35,6 +35,11 @@ struct Simulation {
   bool classicClearOnReturn = true, classicClearOnOk = true, classicReadbackMismatch = false;
   std::wstring classicEditText = L"纸巾盒 D4 紧配.dwg";
   int classicEnterPosts = 0, classicOkCommands = 0, classicWrites = 0;
+  bool inProcSucceeds = false;
+  int inProcCalls = 0;
+  HWND inProcTarget = nullptr;
+  DWORD inProcPid = 0, inProcThread = 0;
+  std::wstring inProcPath;
   DWORD slept = 0;
   std::vector<HWND> enumerated;
   std::vector<Message> messages;
@@ -216,6 +221,15 @@ LRESULT fakeMessage(HWND window, UINT kind, WPARAM key, LPARAM data, UINT flags,
   simulation.actions.push_back(kind == WM_KEYDOWN ? "enter-down" : "enter-up");
   return kind == WM_KEYDOWN ? simulation.enterDelivered : simulation.keyUpDelivered;
 }
+bool fakeInProcNavigate(HWND target, DWORD pid, DWORD thread, const std::wstring &path) {
+  ++simulation.inProcCalls;
+  simulation.inProcTarget = target;
+  simulation.inProcPid = pid;
+  simulation.inProcThread = thread;
+  simulation.inProcPath = path;
+  simulation.actions.push_back("inproc");
+  return simulation.inProcSucceeds;
+}
 }
 
 namespace quick {
@@ -244,7 +258,9 @@ bool addressEdit(HWND edit, HWND dialog) {
 #define GetGUIThreadInfo fakeThreadInfo
 #define Sleep fakeSleep
 #define SendMessageTimeoutW fakeMessage
+#define QUICK_DIALOG_INPROC_NAVIGATOR fakeInProcNavigate
 #include "../src/quick_dialog.cpp"
+#undef QUICK_DIALOG_INPROC_NAVIGATOR
 #undef SendMessageTimeoutW
 #undef Sleep
 #undef GetGUIThreadInfo
@@ -296,8 +312,8 @@ void activation() {
     check(request.run() == Result::Success, "asynchronous activation succeeds after the target processes WM_NULL");
     check(simulation.foregroundAfterActivate == otherWindow() && simulation.foreground == targetWindow(),
           "activation request alone does not prematurely report the dialog as foreground");
-    check(simulation.actions == std::vector<std::string>{"activate", "acknowledge", "focus-address", "text", "enter-down", "enter-up"},
-          "activation acknowledgement precedes scoped address focus, write and Enter");
+    check(simulation.actions == std::vector<std::string>{"activate", "acknowledge", "inproc", "focus-address", "text", "enter-down", "enter-up"},
+          "activation acknowledgement precedes in-process attempt and scoped address fallback");
     check(simulation.enumerated == std::vector<HWND>{filenameWindow(), addressWindow()} && count(WM_NEXTDLGCTL) == 1,
           "address discovery skips the filename edit even when it is enumerated first");
     auto written = std::find_if(simulation.messages.begin(), simulation.messages.end(), [](const Message &message) { return message.kind == WM_SETTEXT; });
@@ -509,11 +525,47 @@ void classicDialogs() {
   }
   simulation = {};
 }
+void inProcessNavigation() {
+  {
+    Request request;
+    simulation.inProcSucceeds = true;
+    check(request.run() == Result::Success, "in-process ShellBrowser/IFileDialog navigation succeeds directly");
+    check(simulation.inProcCalls == 1 && simulation.inProcTarget == targetWindow() &&
+          simulation.inProcPid == simulation.process && simulation.inProcThread == simulation.thread &&
+          simulation.inProcPath == L"D:\\测试 folder\\目标",
+          "in-process navigation receives the verified target identity and exact Unicode path");
+    check(simulation.actions == std::vector<std::string>{"activate", "acknowledge", "inproc"},
+          "successful in-process navigation avoids touching address bar or filename controls");
+    check(simulation.enumerated.empty() && !count(WM_NEXTDLGCTL) && !simulation.addressShortcuts,
+          "in-process navigation skips control enumeration, focus changes and F4");
+    noInput("in-process navigation sends zero keyboard or edit messages");
+  }
+  {
+    Request request;
+    simulation.inProcSucceeds = true;
+    simulation.activationAccepted = false;
+    check(request.run() == Result::ActivationFailed && !simulation.inProcCalls,
+          "denied activation cancels before invoking the in-process hook");
+  }
+  {
+    Request request;
+    simulation.inProcSucceeds = true;
+    simulation.afterAcknowledgement = [&] { request.cancel(); };
+    check(request.run() == Result::TargetChanged && !simulation.inProcCalls,
+          "stale request cancels before invoking the in-process hook");
+  }
+  {
+    Request request;
+    simulation.inProcSucceeds = false;
+    check(request.run() == Result::Success && simulation.inProcCalls == 1 && count(WM_SETTEXT) == 1,
+          "failed in-process hook seamlessly falls back to address-bar navigation");
+  }
+}
 }
 int main() {
   try {
-    activation(); cancellation(); focusSafety(); failures(); classicDialogs();
-    std::cout << "PASS " << checks << " dialog navigation checks: activation, identity, cancellation, focus safety, classic dialog fallback, input and submission failures\n";
+    activation(); cancellation(); focusSafety(); failures(); classicDialogs(); inProcessNavigation();
+    std::cout << "PASS " << checks << " dialog navigation checks: activation, identity, cancellation, focus safety, in-process priority, classic dialog fallback, input and submission failures\n";
     return 0;
   } catch (const std::exception &error) { std::cerr << "FAIL " << checks << ": " << error.what() << '\n'; return 1; }
 }

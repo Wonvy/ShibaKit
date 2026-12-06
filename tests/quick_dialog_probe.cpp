@@ -195,7 +195,11 @@ struct Verification {
       log(L"FAIL timeout: destination-folder-event=" + std::to_wstring(reached)); focusTree(target); close(false); return;
     }
     if (worker->done && !reported) {
-      reported = true; log(std::wstring(L"navigate-result: ") + name(worker->result.load()) + L" folder-event=" + std::to_wstring(reached));
+      const unsigned method = quick::dialog::lastInProcessMethod();
+      const wchar_t *methodName = method == 1 ? L"IFileDialog::SetFolder" :
+                                  method == 2 ? L"IShellBrowser::BrowseObject" : L"control-fallback";
+      reported = true; log(std::wstring(L"navigate-result: ") + name(worker->result.load()) +
+                           L" method=" + methodName + L" folder-event=" + std::to_wstring(reached));
       if (worker->result != quick::dialog::NavigateResult::Success) { focusTree(target); close(false); return; }
     }
     if (worker->done && reached) {

@@ -2,3 +2,4 @@ LIBRARY ShibaKitNavigation
 EXPORTS
  DllGetClassObject PRIVATE
  DllCanUnloadNow PRIVATE
+ ShibaKitDialogHookProc

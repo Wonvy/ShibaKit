@@ -8,5 +8,7 @@ enum class NavigateResult {
   AddressUnavailable, AddressWriteFailed, AddressSubmitFailed
 };
 NavigateResult navigate(HWND target, const std::wstring &path, const detail::MenuRequest &request);
+// 0 = control fallback, 1 = in-process IFileDialog::SetFolder, 2 = in-process IShellBrowser::BrowseObject.
+unsigned lastInProcessMethod() noexcept;
 const wchar_t *failureMessage(NavigateResult result) noexcept;
 }
