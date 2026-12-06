@@ -1222,8 +1222,11 @@ LRESULT CALLBACK Panel::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
       return 0;
     case WM_MOVE:
       if (panel->windowPositionReady) {
-        desktop.updateGlass();
-        if (!panel->hasSurface() && !desktop.theme.colors.highContrast && panel->backgroundOpacity() < 100) {
+#ifdef SHIBAKIT_WINUI
+        if (panel->hasSurface()) panel->surface->syncWallpaperBackdropPosition();
+        else
+#endif
+        if (!desktop.theme.colors.highContrast && panel->backgroundOpacity() < 100) {
           RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
         }
       }
@@ -1255,6 +1258,9 @@ LRESULT CALLBACK Panel::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
       if (message == WM_DPICHANGED) panel->place(*reinterpret_cast<RECT *>(l));
       if (panel->collapsed()) panel->setCollapsed();
       panel->updateShape();
+      panel->resize();
+      panel->updateShadow();
+      if (panel->windowPositionReady) desktop.updateGlass();
       panel->refresh(desktop.groups[panel->index]);
       return 0;
     }

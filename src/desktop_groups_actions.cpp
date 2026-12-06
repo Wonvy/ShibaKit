@@ -242,6 +242,7 @@ bool Desktop::openPanel(size_t index) {
     ShowWindow(handle, SW_HIDE);
   }
   panels.push_back(std::move(panel));
+  rebuilding = wasRebuilding;
   updateShadows();
   lower(handle);
   return true;
@@ -261,6 +262,10 @@ void Panel::updateShadow() {
   const int offset = MulDiv(static_cast<int>(style.shadowOffset), dpi, 96);
   const int width = box.right - box.left + 2 * spread, height = box.bottom - box.top + 2 * spread;
   const int diameter = cornerDiameter();
+  if (shadow && GetParent(shadow) != desktop.host) {
+    DestroyWindow(std::exchange(shadow, nullptr));
+    shadowSize = {};
+  }
   if (!shadow) {
     DesktopDpiScope dpiScope(desktop.host);
     shadow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -286,6 +291,7 @@ void Panel::updateShadow() {
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     auto position = desktopWindowPoint(shadow, origin);
     if (UpdateLayeredWindow(shadow, nullptr, &position, &size, dc, &source, 0, &blend, ULW_ALPHA)) {
+      placeDesktopWindow(shadow, {origin.x, origin.y, origin.x + width, origin.y + height}, SWP_NOSIZE);
       shadowSize = size;
       shadowDiameter = diameter;
       shadowDpi = dpi;
@@ -512,46 +518,38 @@ bool Desktop::ensureHost() {
   rebuilding = true;
   struct Reset { bool &value; ~Reset() { value = false; } } reset{rebuilding};
   panels.clear();
-  glass.clear();
   host = next;
   if (!host) return false;
   for (size_t i = 0; i < groups.size(); ++i) {
     if (!openPanel(i)) { panels.clear(); return false; }
   }
+  rebuilding = false;
+  updateShadows();
+  lower();
   return true;
 }
 
-void Desktop::updateGlass(HWND raisedPanel) {
+void Desktop::updateGlass(HWND) {
   if (rebuilding || quitting || !IsWindow(host)) return;
-  std::vector<GlassArea> areas;
-  std::map<int, std::shared_ptr<const WallpaperFrame>> frames;
 #ifdef SHIBAKIT_WINUI
-  if (!boxesHidden) {
-    // Follow the sibling order that lower() will apply, including the newly
-    // raised box, so overlapping boxes retain their own blur on the first frame.
-    std::vector<Panel *> ordered;
-    for (auto child = GetTopWindow(host); child; child = GetWindow(child, GW_HWNDNEXT)) {
-      const auto found = std::find_if(panels.begin(), panels.end(), [child](const auto &p) { return p->window == child; });
-      if (found != panels.end()) ordered.push_back(found->get());
+  for (const auto &p : panels) {
+    auto &panel = *p;
+    if (!panel.hasSurface()) continue;
+    if (boxesHidden || panel.dockHidden || !panel.surface->usesDesktopGlass() ||
+        theme.colors.highContrast || panel.backgroundOpacity() >= 100) {
+      panel.surface->setWallpaperBackdrop({}, false);
+      continue;
     }
-    const auto raised = std::find_if(ordered.begin(), ordered.end(), [raisedPanel](auto p) { return p->window == raisedPanel; });
-    if (raised != ordered.end()) std::rotate(ordered.begin(), raised, raised + 1);
-    for (auto p : ordered) {
-      auto &panel = *p;
-      RECT bounds{};
-      if (panel.dockHidden || !GetWindowRect(panel.window, &bounds)) continue;
-      int strength = -1;
-      if (panel.hasSurface() && panel.surface->usesDesktopGlass() && panel.backgroundBlur() >= 0) {
-        const int wanted = panel.backgroundBlur();
-        auto image = wallpaperBackdrop(wanted);
-        if (image) panel.renderedBlur = wanted;
-        strength = panel.renderedBlur;
-        if (!image) image = wallpaperBackdrop(strength);
-        auto &frame = frames[strength];
-        if (image) frame = std::move(image);
-      }
-      areas.push_back({bounds, panel.cornerDiameter(), strength});
+    const int wanted = std::clamp(panel.backgroundBlur(), 0, 100);
+    if (wanted == 0) {
+      panel.renderedBlur = 0;
+      panel.surface->setWallpaperBackdrop({}, false);
+      continue;
     }
+    auto image = wallpaperBackdrop(wanted);
+    if (image) panel.renderedBlur = wanted;
+    else if (panel.renderedBlur > 0) image = wallpaperBackdrop(panel.renderedBlur);
+    panel.surface->setWallpaperBackdrop(std::move(image), true);
   }
 #endif
   if (!boxesHidden && !theme.colors.highContrast) {
@@ -567,12 +565,6 @@ void Desktop::updateGlass(HWND raisedPanel) {
       }
     }
   }
-  std::erase_if(glass, [&](const auto &layer) { return !frames.contains(layer.first); });
-  for (auto &[strength, image] : frames) {
-    auto &layer = glass[strength];
-    if (!layer) layer = std::make_unique<DesktopGlass>();
-    layer->update(host, std::move(image), areas, strength);
-  }
 }
 
 void Desktop::lower(HWND raisedPanel) {
@@ -587,8 +579,6 @@ void Desktop::lower(HWND raisedPanel) {
     std::rotate(boxes.begin(), raised, raised + 1);
   for (const auto &panel : panels)
     if (panel->shadow && panel->shadowSize.cx) boxes.push_back(panel->shadow);
-  for (const auto &[strength, layer] : glass)
-    if (layer->handle()) boxes.push_back(layer->handle());
   lowerDesktopWindows(host, boxes);
 }
 void Desktop::manage() {

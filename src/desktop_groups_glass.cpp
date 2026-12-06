@@ -27,8 +27,8 @@ bool DesktopGlass::update(HWND host, std::shared_ptr<const WallpaperFrame> image
     if (window) ShowWindow(window, SW_HIDE);
     shown = false; return true;
   }
-  DesktopDpiScope dpi(host);
   if (!window) {
+    DesktopDpiScope dpi(host);
     WNDCLASSW cls{}; cls.lpfnWndProc = proc; cls.hInstance = GetModuleHandleW(nullptr);
     cls.lpszClassName = L"ShibaKit.DesktopGroups.Glass";
     RegisterClassW(&cls);
@@ -55,12 +55,18 @@ bool DesktopGlass::update(HWND host, std::shared_ptr<const WallpaperFrame> image
       SIZE size{width, height};
       rendered = copied && copied != GDI_ERROR && UpdateLayeredWindow(window, nullptr, &position, &size,
           dc, &source, 0, nullptr, ULW_OPAQUE);
+      if (rendered) placeDesktopWindow(window, image->screen, SWP_NOSIZE);
       SelectObject(dc, old);
     }
     if (dc) DeleteDC(dc);
     if (bitmap) DeleteObject(bitmap);
     if (!rendered) return false;
     frame = std::move(image);
+  }
+  RECT actual{};
+  if (!GetWindowRect(window, &actual) || !EqualRect(&actual, &frame->screen)) {
+    placeDesktopWindow(window, frame->screen, SWP_NOSIZE);
+    if (!GetWindowRect(window, &actual)) actual = frame->screen;
   }
   // The wallpaper bitmap never moves with a box. Only its desktop-space mask
   // changes, avoiding a separately committed XAML image offset on every frame.
@@ -74,7 +80,7 @@ bool DesktopGlass::update(HWND host, std::shared_ptr<const WallpaperFrame> image
     const auto part = diameter > 0 ? CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter)
                                   : CreateRectRgn(0, 0, width, height);
     if (!part) { DeleteObject(region); DeleteObject(current); DeleteObject(occupied); return false; }
-    OffsetRgn(part, area.bounds.left - frame->screen.left, area.bounds.top - frame->screen.top);
+    OffsetRgn(part, area.bounds.left - actual.left, area.bounds.top - actual.top);
     if (area.strength == strength) {
       CombineRgn(current, part, occupied, RGN_DIFF);
       CombineRgn(region, region, current, RGN_OR);

@@ -23,6 +23,27 @@ WallpaperPlacement placeWallpaper(SIZE image, RECT screen, DESKTOP_WALLPAPER_POS
   return {screen.left + (width - image.cx * scale) / 2, screen.top + (height - image.cy * scale) / 2,
           image.cx * scale, image.cy * scale};
 }
+BackdropTransform computeBackdropTransform(RECT wallpaperScreen, SIZE wallpaperPixels,
+                                           RECT boxScreen, double rasterizationScale) noexcept {
+  const double screenWidth = static_cast<double>(wallpaperScreen.right) - static_cast<double>(wallpaperScreen.left);
+  const double screenHeight = static_cast<double>(wallpaperScreen.bottom) - static_cast<double>(wallpaperScreen.top);
+  const double boxWidth = static_cast<double>(boxScreen.right) - static_cast<double>(boxScreen.left);
+  const double boxHeight = static_cast<double>(boxScreen.bottom) - static_cast<double>(boxScreen.top);
+  if (screenWidth <= 0 || screenHeight <= 0 || wallpaperPixels.cx <= 0 || wallpaperPixels.cy <= 0 ||
+      boxWidth <= 0 || boxHeight <= 0 || !std::isfinite(rasterizationScale) || rasterizationScale <= 0) {
+    return {};
+  }
+  const double width = static_cast<double>(wallpaperPixels.cx);
+  const double height = static_cast<double>(wallpaperPixels.cy);
+  const double scaleX = (screenWidth / rasterizationScale) / width;
+  const double scaleY = (screenHeight / rasterizationScale) / height;
+  const double translateX = (static_cast<double>(wallpaperScreen.left) - static_cast<double>(boxScreen.left)) / rasterizationScale;
+  const double translateY = (static_cast<double>(wallpaperScreen.top) - static_cast<double>(boxScreen.top)) / rasterizationScale;
+  if (!std::isfinite(scaleX) || !std::isfinite(scaleY) || !std::isfinite(translateX) || !std::isfinite(translateY)) {
+    return {};
+  }
+  return {width, height, scaleX, scaleY, translateX, translateY, true};
+}
 void blurWallpaper(WallpaperFrame &frame, int radius) {
   if (radius <= 0) return;
   if (frame.width <= 0 || frame.height <= 0 || frame.pixels.size() != size_t(frame.width) * frame.height) return;

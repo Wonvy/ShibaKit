@@ -195,6 +195,7 @@ int main(int argc, char **argv) {
         if (desktopHost) {
           for (int i = 0; i < 100 && !surface.acrylicActive(); ++i) pump(25);
           if (!surface.acrylicActive()) { log("FAIL: desktop glass background did not load"); result = 12; }
+          surface.setWallpaperBackdrop(desktop_groups::wallpaperBackdrop());
           RECT bounds{}; GetWindowRect(host, &bounds);
           const desktop_groups::GlassArea areas[]{{bounds, 8}};
           if (!glass.update(desktop, desktop_groups::wallpaperBackdrop(), areas) || !glass.handle()) result = 12;

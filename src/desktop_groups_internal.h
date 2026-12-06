@@ -640,7 +640,6 @@ public:
   ULONGLONG lastFolderRefresh = 0;
   HWND host = nullptr;
   bool rebuilding = false;
-  std::map<int, std::unique_ptr<DesktopGlass>> glass;
   std::unique_ptr<PreviewKeys> previewKeys;
   std::optional<PreviewTarget> previewTarget() const;
   std::optional<search::Entry> pendingSearch;

@@ -9,6 +9,10 @@
 #include <string>
 #include <vector>
 
+namespace desktop_groups {
+struct WallpaperFrame;
+}
+
 namespace desktop_groups::winui {
 inline constexpr LRESULT titleHeightHit = 0x100;
 
@@ -87,6 +91,8 @@ public:
   int pageCapacity(bool listMode, int logicalIconSize, int titleHeight, int cornerRadius, int spacing, bool showDots) const;
   void pagination(int page, int pages, std::function<void(int)> navigate);
   void appearance(bool dark, bool highContrast, COLORREF tint, BYTE opacity, bool glass);
+  void setWallpaperBackdrop(std::shared_ptr<const WallpaperFrame> image, bool keepPrevious = false);
+  void syncWallpaperBackdropPosition();
   bool acrylicActive() const;
   bool usesDesktopGlass() const;
   void header(const std::vector<std::wstring> &titles, std::size_t active, bool collapsed,

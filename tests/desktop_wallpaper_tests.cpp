@@ -45,6 +45,30 @@ int main(int argc, char **argv) {
           !isSolidColorWallpaper(L"C:\\Users\\Test\\AppData\\Roaming\\Microsoft\\Windows\\Themes\\TranscodedWallpaper", 2),
           "solid color desktop mode is detected when SPI wallpaper path is empty or BackgroundType is 1");
     {
+      const auto approx = [](double actual, double expected) { return std::abs(actual - expected) < 1e-6; };
+      const RECT dualVirtual{-1920, 0, 2560, 1080};
+      const auto leftMonitorBox = computeBackdropTransform(dualVirtual, {1120, 270}, {-630, 270, -270, 524}, 1.0);
+      check(leftMonitorBox.valid && approx(leftMonitorBox.width, 1120.0) && approx(leftMonitorBox.height, 270.0) &&
+            approx(leftMonitorBox.scaleX, 4.0) && approx(leftMonitorBox.scaleY, 4.0) &&
+            approx(leftMonitorBox.translateX, -1290.0) && approx(leftMonitorBox.translateY, -270.0),
+            "in-surface backdrop maps negative-origin secondary monitor box exactly");
+      const auto rightMonitorBox = computeBackdropTransform(dualVirtual, {1120, 270}, {400, 100, 760, 354}, 1.0);
+      check(rightMonitorBox.valid && approx(rightMonitorBox.translateX, -2320.0) && approx(rightMonitorBox.translateY, -100.0),
+            "in-surface backdrop maps primary monitor box relative to full virtual screen");
+      const auto mixedDpi = computeBackdropTransform({-3840, 0, 1920, 2160}, {1440, 540}, {-2000, 300, -1460, 681}, 1.5);
+      check(mixedDpi.valid && approx(mixedDpi.scaleX, 5760.0 / 1.5 / 1440.0) &&
+            approx(mixedDpi.scaleY, 2160.0 / 1.5 / 540.0) &&
+            approx(mixedDpi.translateX, -1840.0 / 1.5) && approx(mixedDpi.translateY, -300.0 / 1.5),
+            "in-surface backdrop scales cleanly for mixed-DPI multi-monitor layouts");
+      const auto oddWidth = computeBackdropTransform({0, 0, 1366, 768}, {342, 192}, {100, 50, 460, 304}, 1.0);
+      check(oddWidth.valid && approx(oddWidth.scaleX, 1366.0 / 342.0) && approx(oddWidth.scaleY, 4.0),
+            "in-surface backdrop preserves non-multiple step scaling without drift");
+      check(!computeBackdropTransform({0, 0, 0, 1080}, {100, 100}, {0, 0, 100, 100}, 1.0).valid &&
+            !computeBackdropTransform(dualVirtual, {1120, 270}, {-630, 270, -270, 524}, 0.0).valid &&
+            !computeBackdropTransform(dualVirtual, {1120, 270}, {-630, 270, -270, 524}, std::nan("")).valid,
+            "invalid backdrop parameters are rejected safely");
+    }
+    {
       const auto host = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
           -32000, -32000, 800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
       check(host != nullptr, "create isolated glass host");
@@ -60,6 +84,15 @@ int main(int argc, char **argv) {
               "glass clips to the moving box without covering native desktop elsewhere");
         DeleteObject(region);
         check(GetParent(glass.handle()) == host && !(GetWindowLongPtrW(glass.handle(),GWL_EXSTYLE)&WS_EX_TOPMOST), "glass stays inside desktop layer");
+      }
+      {
+        // Moving the host shifts child coordinates; updating with the same frame must re-sync screen placement.
+        SetWindowPos(host, nullptr, -32200, -32000, 1200, 600, SWP_NOZORDER | SWP_NOACTIVATE);
+        const GlassArea shifted[]{{{-31900, -31980, -31700, -31780}, 12}};
+        check(glass.update(host, image, shifted) && glass.handle(), "resync glass when host shifts without frame change");
+        RECT actual{}; GetWindowRect(glass.handle(), &actual);
+        check(EqualRect(&actual, &image->screen), "glass screen rect stays aligned with wallpaper after host shift");
+        SetWindowPos(host, nullptr, -32000, -32000, 800, 600, SWP_NOZORDER | SWP_NOACTIVATE);
       }
       check(glass.update(host,image,{}) && !glass.handle(), "turning glass off removes its visible layer");
       DesktopGlass frontGlass;

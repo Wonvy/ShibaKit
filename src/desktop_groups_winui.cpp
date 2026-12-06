@@ -389,6 +389,18 @@ struct Surface::State {
   controls::Grid root{nullptr};
   ux::IUIElementProtected rootCursor{nullptr};
   LRESULT resizeCursorHit = HTCLIENT;
+  controls::Canvas backdropLayer{nullptr};
+  ux::Media::RectangleGeometry backdropClip{nullptr};
+  controls::Image backdropImage{nullptr};
+  ux::Media::CompositeTransform backdropTransform{nullptr};
+  controls::Border tintLayer{nullptr};
+  std::shared_ptr<const WallpaperFrame> backdropFrame;
+  std::shared_ptr<const WallpaperFrame> backdropRequestedFrame;
+  std::shared_ptr<const WallpaperFrame> backdropPendingFrame;
+  ux::Media::Imaging::SoftwareBitmapSource backdropSource{nullptr};
+  ux::Media::Imaging::SoftwareBitmapSource backdropPendingSource{nullptr};
+  ::winrt::Windows::Foundation::IAsyncAction backdropPendingOp{nullptr};
+  uint64_t backdropGeneration = 0;
   ux::Media::SolidColorBrush backgroundTint{nullptr};
   ux::Shapes::Path outline{nullptr};
   ux::Media::RectangleGeometry outlineBounds{nullptr};
@@ -494,6 +506,7 @@ struct Surface::State {
 
   ~State() {
     alive->store(false);
+    try { clearBackdrop(); } catch (...) {}
     try { if (frameToken) ux::Media::CompositionTarget::Rendering(frameToken); } catch (...) {}
     try { if (tabHover) tabHover.Stop(); } catch (...) {}
     try { if (reflowTimer) reflowTimer.Stop(); } catch (...) {}
@@ -1194,6 +1207,66 @@ struct Surface::State {
     positionOutline();
   }
 
+  double backdropScale() const {
+    try {
+      if (root) {
+        if (const auto xamlRoot = root.XamlRoot()) {
+          if (const double raster = xamlRoot.RasterizationScale(); raster > 0 && std::isfinite(raster))
+            return raster;
+        }
+      }
+    } catch (...) {}
+    const auto dpi = GetDpiForWindow(parent ? parent : islandWindow);
+    return dpi ? dpi / 96.0 : 1.0;
+  }
+
+  void clearBackdrop() {
+    ++backdropGeneration;
+    if (backdropPendingOp) {
+      try { backdropPendingOp.Cancel(); } catch (...) {}
+      backdropPendingOp = nullptr;
+    }
+    backdropPendingSource = nullptr;
+    backdropPendingFrame.reset();
+    backdropRequestedFrame.reset();
+    backdropFrame.reset();
+    backdropSource = nullptr;
+    if (backdropImage) backdropImage.Source(nullptr);
+    if (backdropLayer) backdropLayer.Visibility(ux::Visibility::Collapsed);
+  }
+
+  void positionBackdrop() {
+    if (!backdropLayer || !backdropImage || !backdropTransform) return;
+    if (!wallpaperGlass || highContrast || boxOpacity == 255 || !backdropFrame || !backdropSource) {
+      backdropLayer.Visibility(ux::Visibility::Collapsed);
+      return;
+    }
+    RECT box{};
+    if (!parent || !GetWindowRect(parent, &box)) {
+      backdropLayer.Visibility(ux::Visibility::Collapsed);
+      return;
+    }
+    const double scale = backdropScale();
+    const auto transform = computeBackdropTransform(
+        backdropFrame->screen, {backdropFrame->width, backdropFrame->height}, box, scale);
+    if (!transform.valid) {
+      backdropLayer.Visibility(ux::Visibility::Collapsed);
+      return;
+    }
+    if (backdropClip) {
+      const float clipWidth = static_cast<float>((box.right - box.left) / scale);
+      const float clipHeight = static_cast<float>((box.bottom - box.top) / scale);
+      backdropClip.Rect({0.0f, 0.0f, std::max(0.0f, clipWidth), std::max(0.0f, clipHeight)});
+    }
+    if (backdropImage.Width() != transform.width) backdropImage.Width(transform.width);
+    if (backdropImage.Height() != transform.height) backdropImage.Height(transform.height);
+    backdropTransform.ScaleX(transform.scaleX);
+    backdropTransform.ScaleY(transform.scaleY);
+    backdropTransform.TranslateX(transform.translateX);
+    backdropTransform.TranslateY(transform.translateY);
+    backdropLayer.Visibility(ux::Visibility::Visible);
+  }
+
   void positionBody() {
     const auto bottom = contentBottomPadding(cornerRadius);
     body.Margin({contentLeftPadding, headerHeight + contentTopPadding, contentRightPadding,
@@ -1837,7 +1910,7 @@ Surface::Surface(HWND parent, Events events, IDropTarget *dropTarget) : state(st
     state->selectedHoverFill = solidBrush(0, 0);
     state->selectedPressedFill = solidBrush(0, 0);
     state->borderlessItemBrush = solidBrush(0, 0);
-    state->root.Background(state->backgroundTint);
+    state->root.Background(solidBrush(0, 0));
     const auto resizeCursor = ::winrt::box_value(ux::Input::PointerEventHandler(
         [state = state.get()](auto const &, const auto &args) { state->trackResizeCursor(args); }));
     state->root.AddHandler(ux::UIElement::PointerEnteredEvent(), resizeCursor, true);
@@ -1877,6 +1950,27 @@ Surface::Surface(HWND parent, Events events, IDropTarget *dropTarget) : state(st
     state->titleBar = controls::Canvas{};
     state->titleBar.Height(state->headerHeight);
     state->titleBar.VerticalAlignment(ux::VerticalAlignment::Top);
+    state->backdropLayer = controls::Canvas{};
+    state->backdropLayer.IsHitTestVisible(false);
+    state->backdropLayer.Visibility(ux::Visibility::Collapsed);
+    state->backdropClip = ux::Media::RectangleGeometry{};
+    state->backdropLayer.Clip(state->backdropClip);
+    state->backdropLayer.SizeChanged([clip = state->backdropClip](auto const &, const ux::SizeChangedEventArgs &args) {
+      const auto size = args.NewSize();
+      clip.Rect({0, 0, size.Width, size.Height});
+    });
+    state->backdropTransform = ux::Media::CompositeTransform{};
+    state->backdropImage = controls::Image{};
+    state->backdropImage.IsHitTestVisible(false);
+    state->backdropImage.Stretch(ux::Media::Stretch::Fill);
+    state->backdropImage.RenderTransformOrigin({0.0f, 0.0f});
+    state->backdropImage.RenderTransform(state->backdropTransform);
+    state->backdropLayer.Children().Append(state->backdropImage);
+    state->tintLayer = controls::Border{};
+    state->tintLayer.IsHitTestVisible(false);
+    state->tintLayer.Background(state->backgroundTint);
+    state->root.Children().Append(state->backdropLayer);
+    state->root.Children().Append(state->tintLayer);
     state->root.Children().Append(state->body);
     state->root.Children().Append(state->titleBar);
     state->root.Children().Append(state->pageDots);
@@ -2021,6 +2115,7 @@ void Surface::place(RECT bounds) {
     const auto width = std::max(1L, bounds.right - bounds.left);
     const auto height = std::max(1L, bounds.bottom - bounds.top);
     state->island.SiteBridge().MoveAndResize({bounds.left, bounds.top, width, height});
+    state->positionBackdrop();
     state->positionHeader();
     state->positionOutline();
     state->updatePageLayout();
@@ -2238,8 +2333,10 @@ void Surface::appearance(bool dark, bool highContrast, COLORREF tint, BYTE opaci
         state->acrylicAttached = false;
       }
       state->backgroundTint.Color(windowsColor(tint, opacity));
+      state->positionBackdrop();
       return;
     }
+    state->clearBackdrop();
     if (opacity >= minimumAcrylicOpacity && glass && !highContrast && backdrops::DesktopAcrylicController::IsSupported()) {
       if (!state->acrylic) state->acrylic = ::winrt::make_self<BoxAcrylic>();
       state->acrylic->appearance(dark, tint);
@@ -2263,8 +2360,100 @@ void Surface::appearance(bool dark, bool highContrast, COLORREF tint, BYTE opaci
   try { state->backgroundTint.Color(windowsColor(tint, highContrast ? 255 : opacity)); } catch (...) {}
 }
 
+void Surface::setWallpaperBackdrop(std::shared_ptr<const WallpaperFrame> image, bool keepPrevious) {
+  if (!available()) return;
+  try {
+    if (!state->wallpaperGlass || state->highContrast || state->boxOpacity == 255) {
+      state->clearBackdrop();
+      return;
+    }
+    if (!image) {
+      if (keepPrevious && state->backdropFrame && state->backdropSource) {
+        state->positionBackdrop();
+        return;
+      }
+      state->clearBackdrop();
+      return;
+    }
+    if (image->width <= 0 || image->height <= 0 ||
+        image->pixels.size() != static_cast<size_t>(image->width) * static_cast<size_t>(image->height) ||
+        image->pixels.size() > (1ULL << 28)) {
+      if (!keepPrevious) state->clearBackdrop();
+      return;
+    }
+    if (image == state->backdropRequestedFrame) {
+      state->positionBackdrop();
+      return;
+    }
+    const auto gen = ++state->backdropGeneration;
+    if (state->backdropPendingOp) {
+      try { state->backdropPendingOp.Cancel(); } catch (...) {}
+      state->backdropPendingOp = nullptr;
+    }
+    state->backdropPendingSource = nullptr;
+    state->backdropPendingFrame.reset();
+    state->backdropRequestedFrame = image;
+    ::winrt::Windows::Storage::Streams::DataWriter writer;
+    writer.WriteBytes(::winrt::array_view<const uint8_t>(
+        reinterpret_cast<const uint8_t *>(image->pixels.data()),
+        static_cast<uint32_t>(image->pixels.size() * sizeof(DWORD))));
+    auto bitmap = imaging::SoftwareBitmap::CreateCopyFromBuffer(
+        writer.DetachBuffer(), imaging::BitmapPixelFormat::Bgra8,
+        image->width, image->height, imaging::BitmapAlphaMode::Premultiplied);
+    auto nextSource = ux::Media::Imaging::SoftwareBitmapSource{};
+    auto op = nextSource.SetBitmapAsync(bitmap);
+    state->backdropPendingFrame = image;
+    state->backdropPendingSource = nextSource;
+    state->backdropPendingOp = op;
+    if (op.Status() == ::winrt::Windows::Foundation::AsyncStatus::Completed) {
+      state->backdropFrame = std::move(state->backdropPendingFrame);
+      state->backdropSource = std::exchange(state->backdropPendingSource, nullptr);
+      state->backdropPendingOp = nullptr;
+      if (state->backdropImage) state->backdropImage.Source(state->backdropSource);
+      state->positionBackdrop();
+    } else {
+      const auto queue = state->root.DispatcherQueue();
+      const auto token = state->alive;
+      auto *rawState = state.get();
+      op.Completed([queue, token, rawState, gen](
+          const ::winrt::Windows::Foundation::IAsyncAction &,
+          ::winrt::Windows::Foundation::AsyncStatus status) {
+        if (!queue) return;
+        const bool completed = status == ::winrt::Windows::Foundation::AsyncStatus::Completed;
+        queue.TryEnqueue([token, rawState, gen, completed] {
+          if (!token->load() || gen != rawState->backdropGeneration) return;
+          if (!completed) {
+            rawState->backdropPendingOp = nullptr;
+            rawState->backdropPendingSource = nullptr;
+            rawState->backdropPendingFrame.reset();
+            rawState->backdropRequestedFrame.reset();
+            return;
+          }
+          try {
+            rawState->backdropFrame = std::move(rawState->backdropPendingFrame);
+            rawState->backdropSource = std::exchange(rawState->backdropPendingSource, nullptr);
+            rawState->backdropPendingOp = nullptr;
+            if (rawState->backdropImage) rawState->backdropImage.Source(rawState->backdropSource);
+            rawState->positionBackdrop();
+          } catch (const ::winrt::hresult_error &error) {
+            logFailure(L"apply wallpaper backdrop", error);
+          }
+        });
+      });
+      state->positionBackdrop();
+    }
+  } catch (const ::winrt::hresult_error &error) {
+    logFailure(L"update wallpaper backdrop", error);
+  }
+}
+
+void Surface::syncWallpaperBackdropPosition() {
+  if (!available()) return;
+  try { state->positionBackdrop(); } catch (...) {}
+}
+
 bool Surface::acrylicActive() const {
-  if (usesDesktopGlass()) return wallpaperBackdrop() != nullptr;
+  if (usesDesktopGlass()) return state->backdropFrame != nullptr || wallpaperBackdrop() != nullptr;
   if (!available() || !state->acrylicAttached || !state->acrylic || !state->acrylic->controller) return false;
   try { return state->acrylic->controller.State() == backdrops::SystemBackdropState::Active; } catch (...) { return false; }
 }

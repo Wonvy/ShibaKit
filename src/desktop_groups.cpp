@@ -616,7 +616,6 @@ void Desktop::importBackup(HWND owner) {
     theme.reset(ui::configuredTheme());
     if (!previewingAppearance) style = configuredAppearance();
     panels.clear();
-    glass.clear();
     host = nullptr;
     if (boxesHidden) setAllBoxesHidden(false);
     ensureHost();
@@ -877,6 +876,8 @@ LRESULT CALLBACK Desktop::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
         panel->setCollapsed();
         RedrawWindow(panel->window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
       }
+      desktop->updateShadows();
+      desktop->lower();
       return 0;
     case refreshMessage:
       if (desktop->rebuilding) return 0;
