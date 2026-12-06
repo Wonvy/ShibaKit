@@ -35,7 +35,8 @@ bool DesktopGlass::update(HWND host, std::shared_ptr<const WallpaperFrame> image
     if (!CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         // Keep pixels under the transparent WinUI siblings: WS_CLIPSIBLINGS
         // would clip away exactly the box regions that need this backdrop.
-        cls.lpszClassName, L"", WS_CHILD, 0, 0, 0, 0, host, nullptr, cls.hInstance, this)) return false;
+        // WS_DISABLED ensures OLE drag-and-drop never treats this backdrop as a target.
+        cls.lpszClassName, L"", WS_CHILD | WS_DISABLED, 0, 0, 0, 0, host, nullptr, cls.hInstance, this)) return false;
   }
   if (image != frame) {
     const int width = image->screen.right - image->screen.left, height = image->screen.bottom - image->screen.top;

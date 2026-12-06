@@ -115,7 +115,14 @@ bool navigate(HWND target, const std::wstring &input, const detail::MenuRequest 
         : nullptr;
     if (!helper) helper = FindWindowExW(HWND_MESSAGE, nullptr, helperClass, nullptr);
     if (!helper) return false;
-    SetForegroundWindow(target);
+    const BOOL activationRequested = SetForegroundWindow(target);
+    if (GetForegroundWindow() != target && (activationRequested || GetForegroundWindow() == nullptr)) {
+      for (int i = 0; i < 25; ++i) {
+        Sleep(10);
+        if (!request.current() || !matches(target, process) || !isDialog(target)) return false;
+        if (GetForegroundWindow() == target) break;
+      }
+    }
     if (!request.current() || GetForegroundWindow() != target || !matches(target, process) || !isDialog(target)) return false;
     Header header{protocolVersion, process, static_cast<uint64_t>(reinterpret_cast<UINT_PTR>(target)),
                   static_cast<uint32_t>(path.size()), 0};

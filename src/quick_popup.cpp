@@ -184,6 +184,27 @@ struct Session {
     if (family(window)) activated = true;
     else if (!context(window)) finish();
   }
+  bool shouldKeepAnchorForeground(unsigned command) const {
+    return command != 0 && !hoverAnchor && anchor && IsWindow(anchor) &&
+           !panels.empty() && panels.front()->branch && panels.front()->branch->keepAnchorForeground &&
+           panels.front()->branch->keepAnchorForeground(command);
+  }
+  bool shouldKeepAnchorOnClick(POINT screenPoint) {
+    if (hoverAnchor || !anchor || !IsWindow(anchor) || panels.empty() ||
+        !panels.front()->branch || !panels.front()->branch->keepAnchorForeground) {
+      return false;
+    }
+    auto [hitPanel, row, action] = hit(screenPoint);
+    if (!hitPanel || row < 0 || size_t(row) >= hitPanel->branch->items.size()) return true;
+    const auto &item = hitPanel->branch->items[row];
+    if (item.slider) return false;
+    if (!item.actions.empty()) {
+      if (action < 0 || size_t(action) >= item.actions.size() || !item.actions[action].enabled) return true;
+      return panels.front()->branch->keepAnchorForeground(item.actions[action].command);
+    }
+    if (!item.command) return true;
+    return panels.front()->branch->keepAnchorForeground(item.command);
+  }
   void finish(unsigned command = 0) {
     if (done) return;
     done = true; selected = command; armed = false;
@@ -195,6 +216,8 @@ struct Session {
       KillTimer(root(), hoverLeaveTimer);
     }
     if (family(GetCapture())) ReleaseCapture();
+    if (shouldKeepAnchorForeground(command) && family(GetForegroundWindow()))
+      SetForegroundWindow(anchor);
     for (auto &panel : panels) { panel->find.close(); ShowWindow(panel->window, SW_HIDE); }
     // A WinEvent/sent-message callback may run inside GetMessage, which keeps
     // waiting after the callback returns. Wake it so the loop can observe done
@@ -822,7 +845,12 @@ LRESULT CALLBACK panelProc(HWND window, UINT message, WPARAM w, LPARAM l) {
       SetBkColor(reinterpret_cast<HDC>(w), session.theme.colors.surface); return reinterpret_cast<LRESULT>(session.theme.card);
     case WM_MEASUREITEM: reinterpret_cast<MEASUREITEMSTRUCT *>(l)->itemHeight = panel->px(31); return TRUE;
     case WM_DRAWITEM: session.draw(*reinterpret_cast<DRAWITEMSTRUCT *>(l), *panel); return TRUE;
-    case WM_MOUSEACTIVATE: return panel->level ? MA_NOACTIVATE : MA_ACTIVATE;
+    case WM_MOUSEACTIVATE: {
+      if (panel->level) return MA_NOACTIVATE;
+      const DWORD pos = GetMessagePos();
+      const POINT point{GET_X_LPARAM(pos), GET_Y_LPARAM(pos)};
+      return session.shouldKeepAnchorOnClick(point) ? MA_NOACTIVATE : MA_ACTIVATE;
+    }
     case WM_ACTIVATEAPP:
       if (!w) session.observeForeground(GetForegroundWindow()); return 0;
     case WM_ACTIVATE:

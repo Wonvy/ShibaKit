@@ -248,6 +248,13 @@ bool Desktop::openPanel(size_t index) {
   return true;
 }
 
+static LRESULT CALLBACK shadowProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
+  if (m == WM_NCHITTEST) return HTTRANSPARENT;
+  if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+  if (m == WM_NCDESTROY) RemoveWindowSubclass(h, shadowProc, id);
+  return DefSubclassProc(h, m, w, l);
+}
+
 void Panel::updateShadow() {
   const auto &style = desktop.style;
   if (desktop.boxesHidden || dockHidden || !style.shadow || !style.shadowOpacity || desktop.theme.colors.highContrast) {
@@ -268,9 +275,13 @@ void Panel::updateShadow() {
   }
   if (!shadow) {
     DesktopDpiScope dpiScope(desktop.host);
+    // Keep the shadow window disabled and click/OLE-transparent so it can never
+    // intercept desktop icon dragging or drops around the box perimeter.
     shadow = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                            L"STATIC", nullptr, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, desktop.host, nullptr, desktop.instance, nullptr);
+                            L"STATIC", nullptr, WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED, 0, 0, 0, 0,
+                            desktop.host, nullptr, desktop.instance, nullptr);
     if (!shadow) return;
+    SetWindowSubclass(shadow, shadowProc, 1, 0);
   }
   POINT origin{box.left - spread, box.top - spread + offset};
   if (shadowSize.cx == width && shadowSize.cy == height && shadowDiameter == diameter && shadowDpi == dpi &&

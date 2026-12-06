@@ -271,7 +271,32 @@ int main() {
           "disabling the feature before command dispatch prevents opening Explorer");
     check(quick::menu(GetModuleHandleW(nullptr), anchor, nullptr, {20, 20}) == 1 && menusShown == 2,
           "disabled desktop feature never displays the menu");
-    std::cout << "PASS " << checks << " desktop menu assertions: folder opening, current folder, history, cancellation\n";
+
+    // Mapped network drive resolution & extended-path helpers.
+    check(quick::toExtendedPath(L"C:\\Work") == L"\\\\?\\C:\\Work", "local path gets extended prefix");
+    check(quick::toExtendedPath(L"\\\\nas\\share\\dir") == L"\\\\?\\UNC\\nas\\share\\dir", "UNC path gets extended UNC prefix");
+    check(quick::toExtendedPath(L"\\\\?\\C:\\Already") == L"\\\\?\\C:\\Already", "already-extended path preserved");
+    check(quick::drivePrefix(L"w:\\Docs") == L"W:", "drive prefix extracts uppercase drive letter");
+    check(quick::drivePrefix(L"\\\\nas\\share") .empty(), "UNC path has no drive prefix");
+    check(quick::rewriteMappedDriveToUnc(L"W:\\Docs\\2026", L"\\\\nas\\share\\") == L"\\\\nas\\share\\Docs\\2026",
+          "mapped subfolder rewrites cleanly to UNC fallback");
+    check(quick::rewriteMappedDriveToUnc(L"W:\\", L"\\\\nas\\share") == L"\\\\nas\\share",
+          "mapped drive root rewrites cleanly to UNC share root");
+    check(quick::rewriteMappedDriveToUnc(L"\\\\nas\\share\\Docs", L"\\\\nas\\share").empty(),
+          "UNC path is not rewritten as mapped drive");
+    const wchar_t remoteShare[] = L"\\\\nas\\share\\";
+    check(RegSetKeyValueW(HKEY_CURRENT_USER, L"Network\\W", L"RemotePath", REG_SZ,
+                          remoteShare, sizeof(remoteShare)) == ERROR_SUCCESS, "store isolated persistent mapping");
+    check(quick::mappedRemotePathFromRegistry(L'w') == L"\\\\nas\\share",
+          "persistent network mapping resolves from HKCU\\Network");
+    check(quick::mappedRemotePathFromRegistry(L'Q').empty(), "unmapped drive letter returns empty remote path");
+    const auto preparedLocal = quick::prepareDirectory(path);
+    check(preparedLocal.available && quick::same(preparedLocal.resolvedPath, path),
+          "existing local directory prepares cleanly");
+    const auto preparedMissing = quick::prepareDirectory(path + L"\\__nonexistent_shibakit_dir__");
+    check(!preparedMissing.available, "missing directory is rejected before Shell navigation");
+
+    std::cout << "PASS " << checks << " desktop menu assertions: folder opening, current folder, history, cancellation, mapped-drive resolution\n";
   } catch (const std::exception &error) { std::cerr << "FAIL " << checks << ": " << error.what() << '\n'; result = 1; }
   CoUninitialize(); return result;
 }

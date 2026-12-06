@@ -14,6 +14,7 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 using Microsoft::WRL::ComPtr;
 namespace viewnav {
 namespace {
@@ -35,6 +36,7 @@ struct Ready {
   navigation::Click click{};
   unsigned long long epoch{};
   navigation::Action action{};
+  bool nativeDoubleClick{};
 };
 struct Target {
   HWND receiver{};
@@ -63,6 +65,104 @@ struct QueryStart { std::shared_ptr<Queries> queries; HMODULE module; };
 std::mutex queriesMutex;
 std::weak_ptr<Queries> currentQueries;
 
+int leftDragSlopX() { return std::max(GetSystemMetrics(SM_CXDRAG), 8); }
+int leftDragSlopY() { return std::max(GetSystemMetrics(SM_CYDRAG), 8); }
+bool leftClickWithin(POINT down, POINT current) {
+  return std::abs(current.x - down.x) <= leftDragSlopX() &&
+         std::abs(current.y - down.y) <= leftDragSlopY();
+}
+int doubleClickMatchWidth() { return std::max(GetSystemMetrics(SM_CXDOUBLECLK), 16); }
+int doubleClickMatchHeight() { return std::max(GetSystemMetrics(SM_CYDOUBLECLK), 16); }
+DWORD clickStaleTimeout() {
+  const UINT interval = GetDoubleClickTime();
+  return std::max<DWORD>(1000, interval <= std::numeric_limits<UINT>::max() - 400 ? interval + 400 : 1000);
+}
+bool matchesDoubleClick(const navigation::Click &first, const navigation::Click &second,
+                        bool nativeDoubleClick) {
+  UINT interval = GetDoubleClickTime();
+  if (nativeDoubleClick && interval <= std::numeric_limits<UINT>::max() - 150)
+    interval += 150;
+  return navigation::isDoubleClick(first, second, interval,
+                                   doubleClickMatchWidth(), doubleClickMatchHeight());
+}
+bool isItemsViewSurface(CONTROLTYPEID type, const wchar_t *cls, const wchar_t *id) {
+  const bool surface = type == UIA_ListControlTypeId || type == UIA_DataGridControlTypeId ||
+                       type == UIA_PaneControlTypeId;
+  return surface &&
+         ((cls && (!wcscmp(cls, L"UIItemsView") || !wcscmp(cls, L"SysListView32"))) ||
+          (id && !wcscmp(id, L"ItemsView")));
+}
+bool isPassiveBlankDescendant(CONTROLTYPEID type) {
+  return type == UIA_ListControlTypeId || type == UIA_DataGridControlTypeId ||
+         type == UIA_PaneControlTypeId || type == UIA_TextControlTypeId ||
+         type == UIA_CustomControlTypeId;
+}
+struct GroupLayoutInfo {
+  bool collapsed = false;
+  bool expanded = false;
+  bool sawHeader = false;
+  LONG headerBottom = std::numeric_limits<LONG>::min();
+  bool sawVisibleItem = false;
+  LONG minItemTop = std::numeric_limits<LONG>::max();
+};
+bool isGroupBodyPoint(POINT point, const GroupLayoutInfo &info) {
+  if (info.collapsed)
+    return false;
+  if (info.sawHeader && point.y <= info.headerBottom)
+    return false;
+  if (info.sawVisibleItem)
+    return point.y >= info.minItemTop;
+  return info.expanded && info.sawHeader && point.y > info.headerBottom;
+}
+bool inspectGroupBlank(IUIAutomationTreeWalker *walker, IUIAutomationElement *group, POINT point) {
+  if (!walker || !group)
+    return false;
+  GroupLayoutInfo info{};
+  ComPtr<IUIAutomationExpandCollapsePattern> expand;
+  if (SUCCEEDED(group->GetCurrentPatternAs(UIA_ExpandCollapsePatternId, IID_PPV_ARGS(&expand))) && expand) {
+    ExpandCollapseState state{};
+    if (SUCCEEDED(expand->get_CurrentExpandCollapseState(&state))) {
+      info.collapsed = state == ExpandCollapseState_Collapsed;
+      info.expanded = state == ExpandCollapseState_Expanded;
+    }
+  }
+  if (info.collapsed)
+    return false;
+  RECT groupRect{};
+  const bool hasGroupRect = SUCCEEDED(group->get_CurrentBoundingRectangle(&groupRect)) &&
+                            groupRect.right > groupRect.left && groupRect.bottom > groupRect.top;
+  ComPtr<IUIAutomationElement> child;
+  if (SUCCEEDED(walker->GetFirstChildElement(group, &child))) {
+    for (unsigned seen = 0; child && seen < 24; ++seen) {
+      CONTROLTYPEID childType{};
+      RECT rect{};
+      const bool hasRect = SUCCEEDED(child->get_CurrentBoundingRectangle(&rect)) &&
+                           rect.right > rect.left && rect.bottom > rect.top;
+      if (SUCCEEDED(child->get_CurrentControlType(&childType)) && hasRect) {
+        if (childType == UIA_ListItemControlTypeId || childType == UIA_DataItemControlTypeId) {
+          info.minItemTop = std::min(info.minItemTop, rect.top);
+          info.sawVisibleItem = true;
+          break;
+        }
+        if (childType == UIA_HeaderControlTypeId || childType == UIA_HeaderItemControlTypeId ||
+            childType == UIA_ButtonControlTypeId || childType == UIA_CheckBoxControlTypeId ||
+            childType == UIA_TextControlTypeId || childType == UIA_CustomControlTypeId ||
+            childType == UIA_PaneControlTypeId || childType == UIA_ImageControlTypeId) {
+          if (!hasGroupRect || rect.top <= groupRect.top + 80) {
+            info.headerBottom = std::max(info.headerBottom, rect.bottom);
+            info.sawHeader = true;
+          }
+        }
+      }
+      ComPtr<IUIAutomationElement> next;
+      if (FAILED(walker->GetNextSiblingElement(child.Get(), &next)))
+        break;
+      child = std::move(next);
+    }
+  }
+  return isGroupBodyPoint(point, info);
+}
+
 // UIA must run off Explorer's UI thread. The UI thread never waits for it.
 bool blank(IUIAutomation *ui, const navigation::Click &click) {
   if (!ui || !IsWindowVisible(click.view) || GetForegroundWindow() != click.root)
@@ -71,30 +171,40 @@ bool blank(IUIAutomation *ui, const navigation::Click &click) {
   if (under != click.view && !IsChild(click.view, under))
     return false;
   ComPtr<IUIAutomationElement> element;
-  if (FAILED(ui->ElementFromPoint(click.point, &element)) || !element)
+  HRESULT hit = ui->ElementFromPoint(click.point, &element);
+  if ((FAILED(hit) || !element) && IsWindowVisible(click.view) && GetForegroundWindow() == click.root) {
+    // Explorer can briefly rebuild UIA nodes while clearing selection on Click 1.
+    Sleep(15);
+    element.Reset();
+    hit = ui->ElementFromPoint(click.point, &element);
+  }
+  if (FAILED(hit) || !element)
     return false;
   ComPtr<IUIAutomationTreeWalker> walker;
-  // Empty-folder labels and passive layout panes can be returned as the hit
-  // element on Win11. Walk only through passive children to the ItemsView;
-  // crossing a file item, group, header or other interactive control is forbidden.
+  // Empty-folder labels, passive layout panes, and expanded group bodies
+  // (below their header strip) can be returned as the hit element. Walk only
+  // through allowed nodes to the ItemsView; crossing a file item, header,
+  // group header or other interactive control is forbidden.
   for (unsigned depth = 0; element && depth < 8; ++depth) {
     CONTROLTYPEID type{};
     if (FAILED(element->get_CurrentControlType(&type)))
       return false;
-    const bool surface = type == UIA_ListControlTypeId || type == UIA_DataGridControlTypeId ||
-                         type == UIA_PaneControlTypeId;
-    if (!surface && type != UIA_TextControlTypeId && type != UIA_CustomControlTypeId)
-      return false;
     BSTR cls = nullptr, id = nullptr;
     element->get_CurrentClassName(&cls);
     element->get_CurrentAutomationId(&id);
-    const bool contents = surface &&
-        ((cls && (!wcscmp(cls, L"UIItemsView") || !wcscmp(cls, L"SysListView32"))) ||
-         (id && !wcscmp(id, L"ItemsView")));
+    const bool contents = isItemsViewSurface(type, cls, id);
     SysFreeString(cls);
     SysFreeString(id);
     if (contents)
       return true;
+    if (depth == 0 && type == UIA_GroupControlTypeId) {
+      if (!walker && FAILED(ui->get_RawViewWalker(&walker)))
+        return false;
+      if (!inspectGroupBlank(walker.Get(), element.Get(), click.point))
+        return false;
+    } else if (!isPassiveBlankDescendant(type)) {
+      return false;
+    }
     if (!walker && FAILED(ui->get_RawViewWalker(&walker)))
       return false;
     ComPtr<IUIAutomationElement> parent;
@@ -122,8 +232,8 @@ DWORD WINAPI queryThread(void *argument) {
           CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&ui));
         ComPtr<IUIAutomation2> options;
         if (ui && SUCCEEDED(ui.As(&options))) {
-          options->put_ConnectionTimeout(150);
-          options->put_TransactionTimeout(150);
+          options->put_ConnectionTimeout(350);
+          options->put_TransactionTimeout(350);
         }
         for (;;) {
           Job job;
@@ -139,7 +249,8 @@ DWORD WINAPI queryThread(void *argument) {
           if (!target || !target->alive || target->epoch != job.data.epoch)
             continue;
           auto &c = job.data.click;
-          if (DWORD(GetTickCount() - c.time) > 500) {
+          const DWORD stale = clickStaleTimeout();
+          if (DWORD(GetTickCount() - c.time) > stale) {
             std::lock_guard lock(target->mutex);
             target->previous = {};
             continue;
@@ -147,15 +258,13 @@ DWORD WINAPI queryThread(void *argument) {
           c.blank = blank(ui.Get(), c);
           std::lock_guard targetLock(target->mutex);
           if (!target->alive || target->epoch != job.data.epoch ||
-              DWORD(GetTickCount() - c.time) > 500) {
+              DWORD(GetTickCount() - c.time) > stale) {
             target->previous = {};
             continue;
           }
           if (target->previousEpoch == job.data.epoch &&
               target->previousAction == job.data.action &&
-              navigation::isDoubleClick(target->previous, c, GetDoubleClickTime(),
-                                       GetSystemMetrics(SM_CXDOUBLECLK),
-                                       GetSystemMetrics(SM_CYDOUBLECLK))) {
+              matchesDoubleClick(target->previous, c, job.data.nativeDoubleClick)) {
             target->previous = {};
             target->ready.clear();
             target->ready.push_back(job.data);
@@ -226,7 +335,7 @@ struct Controller {
   std::shared_ptr<Queries> queries;
   POINT down{};
   HWND pressed{};
-  bool dragged{}, stopped{}, refreshPosted{}, detached{};
+  bool dragged{}, nativeDoubleClick{}, stopped{}, refreshPosted{}, detached{};
   unsigned callbacks{};
   navigation::Action action{};
   HWND middlePressed{};
@@ -250,6 +359,8 @@ static LRESULT CALLBACK frameProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PT
 static LRESULT CALLBACK surfaceProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 static void resetDoubleClick(Controller *c) {
   c->pressed = nullptr;
+  c->dragged = false;
+  c->nativeDoubleClick = false;
   if (c->target)
     ++c->target->epoch;
 }
@@ -363,17 +474,36 @@ HRESULT browse(IShellBrowser *browser, HWND expectedView, navigation::Action act
   return browser->BrowseObject(nullptr, SBSP_SAMEBROWSER |
       (action == navigation::Action::Parent ? SBSP_PARENT : SBSP_NAVIGATEBACK));
 }
+static void maybeAttachCursorSurface(Controller *c, HWND current, WPARAM w, LPARAM l) {
+  if (!c || c->stopped)
+    return;
+  if (c->view) {
+    HWND candidate = reinterpret_cast<HWND>(w);
+    if (candidate && candidate != current && IsChild(c->view, candidate) &&
+        !GetPropW(candidate, ownerProperty)) {
+      wchar_t cls[64]{};
+      if (GetClassNameW(candidate, cls, ARRAYSIZE(cls)) &&
+          (!wcscmp(cls, L"DirectUIHWND") || !wcscmp(cls, L"SysListView32") ||
+           !wcscmp(cls, L"DUIViewWndClassName")))
+        addSurface(c, candidate);
+    }
+  } else if ((HIWORD(l) == WM_LBUTTONDOWN || HIWORD(l) == WM_LBUTTONDBLCLK) &&
+             (c->action != navigation::Action::Off || navigation::quickEnabled())) {
+    requestRefresh(c);
+  }
+}
 static void consume(Controller *c) {
   std::deque<Ready> ready;
   {
     std::lock_guard lock(c->target->mutex);
     ready.swap(c->target->ready);
   }
+  const DWORD stale = clickStaleTimeout();
   for (const auto &r : ready) {
     if (c->detached || c->stopped || r.epoch != c->target->epoch || r.click.view != c->view ||
         r.action != navigation::configuredAction() || r.action == navigation::Action::Off ||
         GetForegroundWindow() != c->frame || !IsWindowVisible(c->view) || modifiers() ||
-        (GetAsyncKeyState(VK_LBUTTON) & 0x8000) || DWORD(GetTickCount() - r.click.time) > 500)
+        (c->pressed && c->dragged) || DWORD(GetTickCount() - r.click.time) > stale)
       continue;
     // Navigation can synchronously recreate the view. Do not use its old HWND afterward.
     resetGesture(c);
@@ -413,9 +543,17 @@ static LRESULT CALLBACK frameProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR i
       refresh(c, nullptr);
     } else if (m == resultMessage() && w == c->target->token) {
       consume(c);
-    } else if (m == WM_ACTIVATE || m == WM_SHOWWINDOW ||
-               (m == WM_PARENTNOTIFY && (LOWORD(w) == WM_CREATE || LOWORD(w) == WM_DESTROY))) {
-      resetGesture(c);
+    } else if (m == WM_SETCURSOR) {
+      maybeAttachCursorSurface(c, h, w, l);
+    } else if (m == WM_ACTIVATE) {
+      if (LOWORD(w) == WA_INACTIVE)
+        resetGesture(c);
+      requestRefresh(c);
+    } else if (m == WM_SHOWWINDOW) {
+      if (!w)
+        resetGesture(c);
+      requestRefresh(c);
+    } else if (m == WM_PARENTNOTIFY && (LOWORD(w) == WM_CREATE || LOWORD(w) == WM_DESTROY)) {
       requestRefresh(c);
     } else if (m == WM_NCDESTROY) {
       c->target->alive = false;
@@ -444,9 +582,13 @@ static LRESULT CALLBACK surfaceProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
       std::erase(c->surfaces, h);
       resetGesture(c);
       requestRefresh(c);
-    } else if ((m == WM_PARENTNOTIFY && (LOWORD(w) == WM_CREATE || LOWORD(w) == WM_DESTROY)) ||
-               m == WM_SHOWWINDOW) {
-      resetGesture(c);
+    } else if (m == WM_SETCURSOR) {
+      maybeAttachCursorSurface(c, h, w, l);
+    } else if (m == WM_PARENTNOTIFY && (LOWORD(w) == WM_CREATE || LOWORD(w) == WM_DESTROY)) {
+      requestRefresh(c);
+    } else if (m == WM_SHOWWINDOW) {
+      if (!w)
+        resetGesture(c);
       requestRefresh(c);
     } else if ((m == WM_MBUTTONDOWN || m == WM_MBUTTONDBLCLK) && !c->stopped && navigation::quickEnabled() &&
                !navigation::dialogQuickEnabled() && !modifiers()) {
@@ -471,33 +613,41 @@ static LRESULT CALLBACK surfaceProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
       if (!quick::middleClickWithin(c->middleDown, point)) c->middleDragged = true;
     } else if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK) {
       if (!c->stopped && navigation::configuredAction() != navigation::Action::Off && !modifiers()) {
+        if (!c->queries)
+          c->queries = acquireQueries();
         c->pressed = h;
         c->down = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         ClientToScreen(h, &c->down);
         c->dragged = false;
+        c->nativeDoubleClick = (m == WM_LBUTTONDBLCLK);
       } else
         resetGesture(c);
     } else if (m == WM_MOUSEMOVE && c->pressed == h) {
       POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
       ClientToScreen(h, &p);
-      if (std::abs(p.x - c->down.x) > GetSystemMetrics(SM_CXDRAG) / 2 ||
-          std::abs(p.y - c->down.y) > GetSystemMetrics(SM_CYDRAG) / 2)
+      if (!leftClickWithin(c->down, p))
         c->dragged = true;
     } else if (m == WM_LBUTTONUP) {
       if (c->pressed == h && !c->dragged && !modifiers() && c->queries &&
           GetForegroundWindow() == c->frame && IsWindowVisible(c->view)) {
         POINT p{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         ClientToScreen(h, &p);
-        Job job{c->target, {{p, GetTickCount(), c->frame, c->view, false},
-                           c->target->epoch.load(), navigation::configuredAction()}};
-        std::lock_guard lock(c->queries->mutex);
-        if (c->queries->jobs.size() >= 32) {
+        if (!leftClickWithin(c->down, p)) {
           resetGesture(c);
         } else {
-          c->queries->jobs.push_back(job);
-          c->queries->wake.notify_one();
+          Job job{c->target, {{p, GetTickCount(), c->frame, c->view, false},
+                             c->target->epoch.load(), navigation::configuredAction(),
+                             c->nativeDoubleClick}};
+          std::lock_guard lock(c->queries->mutex);
+          if (c->queries->jobs.size() >= 32) {
+            resetGesture(c);
+          } else {
+            c->queries->jobs.push_back(job);
+            c->queries->wake.notify_one();
+          }
+          c->pressed = nullptr;
+          c->nativeDoubleClick = false;
         }
-        c->pressed = nullptr;
       } else
         resetGesture(c);
     } else if (m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL) {

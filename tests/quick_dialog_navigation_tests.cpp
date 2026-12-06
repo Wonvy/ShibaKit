@@ -25,7 +25,7 @@ struct Message { HWND window; UINT kind; WPARAM key; std::wstring text; };
 struct Simulation {
   HWND foreground = otherWindow(), focus = filenameWindow(), foregroundAfterActivate = nullptr;
   DWORD process = 71, thread = 81;
-  bool dialogValid = true, addressValid = true, activationAccepted = true, acknowledgement = true;
+  bool dialogValid = true, addressValid = true, activationAccepted = true, acknowledgement = true, delayedForeground = false;
   bool guiInfo = true, writeDelivered = true, writeAccepted = true, enterDelivered = true, keyUpDelivered = true;
   bool enumerateAddress = true, focusDelivered = true, focusChanges = true;
   int modifier = 0, activations = 0, guiQueries = 0, globalInputs = 0;
@@ -44,7 +44,7 @@ struct Simulation {
   std::vector<HWND> enumerated;
   std::vector<Message> messages;
   std::vector<std::string> actions;
-  std::function<void()> afterAcknowledgement, afterFocusRequest, afterWrite, beforeFocus;
+  std::function<void()> afterAcknowledgement, afterFocusRequest, afterWrite, beforeFocus, onSleep;
 } simulation;
 DWORD fakeWindowProcess(HWND window, DWORD *process) {
   if (window != targetWindow()) { if (process) *process = 0; return 0; }
@@ -154,6 +154,7 @@ BOOL fakeThreadInfo(DWORD thread, LPGUITHREADINFO info) {
 void fakeSleep(DWORD milliseconds) {
   check(milliseconds <= 10, "address focus polling has short bounded waits");
   simulation.slept += milliseconds;
+  if (simulation.onSleep) simulation.onSleep();
 }
 LRESULT fakeMessage(HWND window, UINT kind, WPARAM key, LPARAM data, UINT flags, UINT timeout, PDWORD_PTR result) {
   check((flags & SMTO_ABORTIFHUNG) && timeout && timeout <= 1000, "dialog messages have bounded waits");
@@ -165,7 +166,7 @@ LRESULT fakeMessage(HWND window, UINT kind, WPARAM key, LPARAM data, UINT flags,
     check(window == targetWindow(), "activation acknowledgement goes only to the target dialog");
     simulation.actions.push_back("acknowledge");
     if (!simulation.acknowledgement) return 0;
-    if (simulation.activationAccepted) simulation.foreground = targetWindow();
+    if (simulation.activationAccepted && !simulation.delayedForeground) simulation.foreground = targetWindow();
     if (simulation.afterAcknowledgement) simulation.afterAcknowledgement();
     return 1;
   }
@@ -322,8 +323,45 @@ void activation() {
   }
   {
     Request request; simulation.activationAccepted = false;
-    check(request.run() == Result::ActivationFailed, "denied foreground activation fails");
+    check(request.run() == Result::ActivationFailed && simulation.slept == 0,
+          "denied foreground activation against another window fails immediately");
     noInput("denied activation never types or submits an address");
+  }
+  {
+    Request request;
+    simulation.delayedForeground = true;
+    simulation.onSleep = [] {
+      if (simulation.slept == 30) simulation.foreground = targetWindow();
+    };
+    check(request.run() == Result::Success && simulation.slept == 30,
+          "accepted activation that finishes after WM_NULL succeeds within bounded settle wait");
+  }
+  {
+    Request request;
+    simulation.delayedForeground = true;
+    simulation.onSleep = [&] {
+      if (simulation.slept == 20) request.cancel();
+    };
+    check(request.run() == Result::TargetChanged && simulation.slept == 20,
+          "request replaced while waiting for async activation cancels navigation");
+    noInput("cancelled async activation never touches the dialog");
+  }
+  {
+    Request request;
+    simulation.delayedForeground = true;
+    check(request.run() == Result::ActivationFailed && simulation.slept == 250,
+          "accepted activation that never completes fails within bounded wait");
+    noInput("timed-out async activation never touches the dialog");
+  }
+  {
+    Request request;
+    simulation.foreground = nullptr;
+    simulation.activationAccepted = false;
+    simulation.onSleep = [] {
+      if (simulation.slept == 20) simulation.foreground = targetWindow();
+    };
+    check(request.run() == Result::Success && simulation.slept == 20,
+          "transient empty foreground during popup-to-dialog handoff settles cleanly");
   }
   {
     Request request; simulation.acknowledgement = false;

@@ -374,13 +374,23 @@ NavigateResult navigate(HWND target, const std::wstring &path, const detail::Men
       GetWindowThreadProcessId(target, &currentPid) == thread && currentPid == pid && isFileDialog(target);
   };
   if (!current()) return NavigateResult::TargetChanged;
-  SetForegroundWindow(target);
+  const BOOL activationRequested = SetForegroundWindow(target);
   // Activation of another input queue is asynchronous. A bounded, harmless
   // message lets the dialog process that activation before we inspect focus.
   DWORD_PTR result = 0;
   if (!SendMessageTimeoutW(target, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &result))
     return NavigateResult::ActivationFailed;
   if (!current()) return NavigateResult::TargetChanged;
+  // Cross-process WM_NULL (QS_SENDMESSAGE) can finish before the target
+  // processes its queued activation event (QS_EVENT), or while a popup-to-
+  // dialog handoff briefly leaves foreground empty. Wait within a short bound.
+  if (GetForegroundWindow() != target && (activationRequested || GetForegroundWindow() == nullptr)) {
+    for (int i = 0; i < 25; ++i) {
+      Sleep(10);
+      if (!current()) return NavigateResult::TargetChanged;
+      if (GetForegroundWindow() == target) break;
+    }
+  }
   if (GetForegroundWindow() != target) return NavigateResult::ActivationFailed;
   auto modifierPressed = [] {
     return (GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) | GetAsyncKeyState(VK_MENU)) & 0x8000;

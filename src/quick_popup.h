@@ -39,6 +39,9 @@ struct Branch {
   std::function<bool(Branch &)> poll;
   // Return true after updating this root in place to keep the same popup open.
   std::function<bool(unsigned)> invoke;
+  // Optional: return true when a command targets anchor so clicks avoid
+  // stealing foreground from anchor and closing hands foreground back first.
+  std::function<bool(unsigned)> keepAnchorForeground;
   bool compact = false;
 };
 unsigned show(HINSTANCE instance, POINT point, std::shared_ptr<Branch> root, ui::ThemeMode theme, HWND anchor,

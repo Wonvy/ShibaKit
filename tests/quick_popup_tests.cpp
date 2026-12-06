@@ -266,7 +266,37 @@ int main() {
       check(!session.done && session.active == 1); // Ellipsis exposes history like the old labelled row.
       session.key(VK_RETURN); check(session.done && session.selected == 42);
     }
-    std::cout << "PASS " << checks << " popup checks: direct click, hover, nested focus, dismissal, keyboard, canceled loading\n";
+    {
+      HWND anchor = CreateWindowExW(0, L"STATIC", L"anchor", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+      check(anchor != nullptr);
+      auto root = compactModel();
+      root->keepAnchorForeground = [](unsigned command) { return command == 41 || command == 51; };
+      Session session(instance, ui::ThemeMode::Dark);
+      auto &panel = session.create(root, {50, 50}, false);
+      session.anchor = anchor;
+      auto screenPointFor = [&](int row, int action) {
+        RECT bounds{}; SendMessageW(panel.list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&bounds));
+        if (action >= 0) bounds = session.actionRect(panel.branch->items[row], bounds, action);
+        POINT pt{action < 0 ? bounds.left + 15 : (bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
+        ClientToScreen(panel.list, &pt);
+        return pt;
+      };
+      check(session.shouldKeepAnchorOnClick(screenPointFor(1, -1)));  // Folder row keeps dialog foreground.
+      check(session.shouldKeepAnchorOnClick(screenPointFor(0, 0)));   // Pin icon keeps dialog foreground.
+      check(session.shouldKeepAnchorOnClick(screenPointFor(2, -1)));  // Submenu-only ellipsis row keeps foreground.
+      check(session.shouldKeepAnchorOnClick(screenPointFor(0, -1)));  // Heading blank space never steals focus.
+      check(!session.shouldKeepAnchorOnClick(screenPointFor(3, 0)));  // Manage opens ShibaKit window -> activates.
+      check(!session.shouldKeepAnchorOnClick(screenPointFor(3, 1)));  // Clear opens ShibaKit prompt -> activates.
+      check(session.shouldKeepAnchorForeground(41) && session.shouldKeepAnchorForeground(51));
+      check(!session.shouldKeepAnchorForeground(52) && !session.shouldKeepAnchorForeground(0));
+      session.hoverAnchor = RECT{0, 0, 20, 20};
+      check(!session.shouldKeepAnchorOnClick(screenPointFor(1, -1)) && !session.shouldKeepAnchorForeground(41));
+      session.hoverAnchor.reset();
+      root->keepAnchorForeground = {};
+      check(!session.shouldKeepAnchorOnClick(screenPointFor(1, -1)) && !session.shouldKeepAnchorForeground(41));
+      DestroyWindow(anchor);
+    }
+    std::cout << "PASS " << checks << " popup checks: direct click, hover, nested focus, dismissal, keyboard, canceled loading, anchor foreground preservation\n";
   } catch (const std::exception &error) { std::cerr << error.what() << '\n'; CoUninitialize(); return 1; }
   CoUninitialize(); return 0;
 }

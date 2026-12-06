@@ -15,10 +15,12 @@
 #include <shlguid.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <winnetwk.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cwctype>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -62,6 +64,135 @@ ComPtr<IShellBrowser> browserFor(HWND target, HWND expectedView, HWND *actualVie
   }
   return {};
 }
+std::wstring toExtendedPath(const std::wstring &path) {
+  if (path.starts_with(L"\\\\?\\")) return path;
+  if (path.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + path.substr(2);
+  return L"\\\\?\\" + path;
+}
+std::wstring drivePrefix(const std::wstring &path) {
+  if (path.size() >= 3 &&
+      ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
+      path[1] == L':' && path[2] == L'\\') {
+    wchar_t drive[3]{static_cast<wchar_t>(std::towupper(path[0])), L':', L'\0'};
+    return drive;
+  }
+  return {};
+}
+std::wstring mappedRemotePathFromRegistry(wchar_t driveLetter) {
+  const wchar_t letter = static_cast<wchar_t>(std::towupper(driveLetter));
+  if (letter < L'A' || letter > L'Z') return {};
+  std::wstring subkey = L"Network\\";
+  subkey.push_back(letter);
+  wchar_t buffer[1024]{};
+  DWORD bytes = sizeof(buffer);
+  if (RegGetValueW(HKEY_CURRENT_USER, subkey.c_str(), L"RemotePath", RRF_RT_REG_SZ,
+                   nullptr, buffer, &bytes) != ERROR_SUCCESS)
+    return {};
+  std::wstring remote(buffer);
+  while (remote.size() > 2 && remote.back() == L'\\') remote.pop_back();
+  return remote.starts_with(L"\\\\") && remote.size() > 3 ? remote : std::wstring{};
+}
+std::wstring rewriteMappedDriveToUnc(const std::wstring &path, const std::wstring &remoteRoot) {
+  if (drivePrefix(path).empty() || !remoteRoot.starts_with(L"\\\\") || remoteRoot.size() <= 3) return {};
+  std::wstring base = remoteRoot;
+  while (base.size() > 2 && base.back() == L'\\') base.pop_back();
+  const std::wstring suffix = path.substr(2);
+  if (suffix == L"\\") return base;
+  return base + suffix;
+}
+struct MappedDriveInfo {
+  bool isNetwork = false;
+  bool disconnected = false;
+  bool mappedInSession = false;
+  std::wstring remoteRoot;
+};
+MappedDriveInfo queryMappedDrive(const std::wstring &drive) {
+  MappedDriveInfo info{};
+  if (drive.size() != 2 || drive[1] != L':') return info;
+  const std::wstring root = drive + L"\\";
+  if (GetDriveTypeW(root.c_str()) == DRIVE_REMOTE) info.isNetwork = true;
+  wchar_t remote[1024]{};
+  DWORD len = ARRAYSIZE(remote);
+  const DWORD res = WNetGetConnectionW(drive.c_str(), remote, &len);
+  if (res == NO_ERROR) {
+    info.isNetwork = true;
+    info.mappedInSession = true;
+    info.remoteRoot = remote;
+  } else if (res == ERROR_CONNECTION_UNAVAIL) {
+    info.isNetwork = true;
+    info.disconnected = true;
+    info.mappedInSession = true;
+    info.remoteRoot = remote;
+  } else if (res == ERROR_MORE_DATA && len > 0 && len <= 32768) {
+    std::wstring wide(len, L'\0');
+    if (WNetGetConnectionW(drive.c_str(), wide.data(), &len) == NO_ERROR) {
+      wide.resize(wcslen(wide.c_str()));
+      info.isNetwork = true;
+      info.mappedInSession = true;
+      info.remoteRoot = std::move(wide);
+    }
+  }
+  if (info.remoteRoot.empty()) {
+    auto regRemote = mappedRemotePathFromRegistry(drive[0]);
+    if (!regRemote.empty()) {
+      info.isNetwork = true;
+      info.remoteRoot = std::move(regRemote);
+    }
+  }
+  return info;
+}
+bool restoreMappedDrive(const std::wstring &drive, const MappedDriveInfo &info) {
+  if (drive.size() != 2 || drive[1] != L':' || !info.mappedInSession) return false;
+  using RestoreFn = DWORD (WINAPI *)(HWND, LPWSTR, BOOL);
+  HMODULE mpr = GetModuleHandleW(L"mpr.dll");
+  if (!mpr) mpr = LoadLibraryW(L"mpr.dll");
+  if (mpr) {
+    if (auto restore = reinterpret_cast<RestoreFn>(GetProcAddress(mpr, "WNetRestoreSingleConnectionW"))) {
+      std::wstring device = drive;
+      const DWORD r = restore(nullptr, device.data(), FALSE);
+      if (r == NO_ERROR || r == ERROR_ALREADY_ASSIGNED) return true;
+    }
+  }
+  if (!info.remoteRoot.empty()) {
+    std::wstring local = drive;
+    std::wstring remote = info.remoteRoot;
+    NETRESOURCEW nr{};
+    nr.dwType = RESOURCETYPE_DISK;
+    nr.lpLocalName = local.data();
+    nr.lpRemoteName = remote.data();
+    const DWORD r = WNetAddConnection2W(&nr, nullptr, nullptr, 0);
+    if (r == NO_ERROR || r == ERROR_ALREADY_ASSIGNED || r == ERROR_DEVICE_ALREADY_REMEMBERED)
+      return true;
+  }
+  return false;
+}
+bool probeDirectory(const std::wstring &candidate, bool verifyLiveIo) {
+  const auto extended = toExtendedPath(candidate);
+  const DWORD attributes = GetFileAttributesW(extended.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+    return false;
+  if (!verifyLiveIo) return true;
+  // Network/mapped folders can return cached attributes even after an SMB
+  // session drops, causing Explorer to pop up "Location is not available".
+  // Opening the directory handle verifies and wakes the live connection first.
+  HANDLE handle = CreateFileW(extended.c_str(), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle != INVALID_HANDLE_VALUE) {
+    CloseHandle(handle);
+    return true;
+  }
+  if (GetLastError() == ERROR_ACCESS_DENIED) {
+    handle = CreateFileW(extended.c_str(), FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle);
+      return true;
+    }
+  }
+  return false;
+}
 struct Scan {
   std::mutex mutex; std::condition_variable ready;
   bool done = false, more = false; DWORD error = 0;
@@ -72,10 +203,27 @@ std::shared_ptr<Scan> scan(const std::wstring &path) {
   std::thread([result, path] {
     std::vector<std::wstring> folders; DWORD error = 0; bool more = false;
     try {
-      auto extended = path.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + path.substr(2) : L"\\\\?\\" + path;
-      auto wildcard = extended + (extended.back() == L'\\' ? L"*" : L"\\*");
+      auto openFind = [](const std::wstring &target, WIN32_FIND_DATAW &entry) {
+        auto extended = toExtendedPath(target);
+        auto wildcard = extended + (extended.back() == L'\\' ? L"*" : L"\\*");
+        return FindFirstFileExW(wildcard.c_str(), FindExInfoBasic, &entry, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+      };
       WIN32_FIND_DATAW entry{};
-      HANDLE find = FindFirstFileExW(wildcard.c_str(), FindExInfoBasic, &entry, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+      HANDLE find = openFind(path, entry);
+      if (find == INVALID_HANDLE_VALUE) {
+        const auto drive = drivePrefix(path);
+        if (!drive.empty()) {
+          const auto mapped = queryMappedDrive(drive);
+          if (mapped.isNetwork) {
+            if (mapped.mappedInSession && restoreMappedDrive(drive, mapped))
+              find = openFind(path, entry);
+            if (find == INVALID_HANDLE_VALUE && !mapped.remoteRoot.empty()) {
+              const auto unc = rewriteMappedDriveToUnc(path, mapped.remoteRoot);
+              if (!unc.empty()) find = openFind(unc, entry);
+            }
+          }
+        }
+      }
       if (find == INVALID_HANDLE_VALUE) error = GetLastError();
       else {
         unsigned checked = 0;
@@ -97,16 +245,72 @@ std::shared_ptr<Scan> scan(const std::wstring &path) {
   }).detach();
   return result;
 }
-bool directoryAvailable(const std::wstring &path) {
-  auto state = std::make_shared<Scan>();
-  std::thread([state, path] {
-    DWORD attributes = GetFileAttributesW(path.c_str());
-    { std::lock_guard lock(state->mutex); state->done = true;
-      state->error = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) ? 0 : ERROR_PATH_NOT_FOUND; }
+struct PreparedDirectory {
+  bool available = false;
+  std::wstring resolvedPath;
+  std::wstring uncFallback;
+};
+PreparedDirectory prepareDirectory(const std::wstring &path) {
+  struct ProbeState {
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool done = false;
+    PreparedDirectory result;
+  };
+  const auto drive = drivePrefix(path);
+  const bool isUnc = path.starts_with(L"\\\\");
+  const bool likelyNetwork = isUnc || (!drive.empty() &&
+      (GetDriveTypeW((drive + L"\\").c_str()) == DRIVE_REMOTE || !mappedRemotePathFromRegistry(drive[0]).empty()));
+  auto state = std::make_shared<ProbeState>();
+  std::thread([state, path, drive, isUnc] {
+    PreparedDirectory result{};
+    try {
+      const MappedDriveInfo mapped = drive.empty() ? MappedDriveInfo{} : queryMappedDrive(drive);
+      const bool network = isUnc || mapped.isNetwork;
+      if (!mapped.remoteRoot.empty())
+        result.uncFallback = rewriteMappedDriveToUnc(path, mapped.remoteRoot);
+      if (mapped.disconnected)
+        restoreMappedDrive(drive, mapped);
+      if (probeDirectory(path, network)) {
+        result.available = true;
+        result.resolvedPath = path;
+      } else if (mapped.isNetwork) {
+        if (mapped.mappedInSession && !mapped.disconnected) {
+          restoreMappedDrive(drive, mapped);
+          if (probeDirectory(path, true)) {
+            result.available = true;
+            result.resolvedPath = path;
+          }
+        }
+        if (!result.available && !result.uncFallback.empty() && probeDirectory(result.uncFallback, true)) {
+          result.available = true;
+          result.resolvedPath = result.uncFallback;
+        }
+      }
+    } catch (...) {}
+    {
+      std::lock_guard lock(state->mutex);
+      state->result = std::move(result);
+      state->done = true;
+    }
     state->ready.notify_all();
   }).detach();
   std::unique_lock lock(state->mutex);
-  return state->ready.wait_for(lock, std::chrono::milliseconds(1500), [&] { return state->done; }) && !state->error;
+  const auto timeout = std::chrono::milliseconds(likelyNetwork ? 5000 : 3000);
+  if (state->ready.wait_for(lock, timeout, [&] { return state->done; }))
+    return state->result;
+  return {};
+}
+HRESULT parseFolderIdList(const std::wstring &path, PIDLIST_ABSOLUTE *out) {
+  if (!out) return E_POINTER;
+  *out = nullptr;
+  SFGAOF attrs = SFGAO_VALIDATE;
+  HRESULT hr = SHParseDisplayName(path.c_str(), nullptr, out, SFGAO_VALIDATE, &attrs);
+  if (FAILED(hr) || !*out) {
+    if (*out) { CoTaskMemFree(*out); *out = nullptr; }
+    hr = SHParseDisplayName(path.c_str(), nullptr, out, 0, nullptr);
+  }
+  return hr;
 }
 std::wstring label(const std::wstring &path) {
   auto title = std::filesystem::path(path).filename().native();
@@ -129,6 +333,7 @@ struct Popup {
   bool showCurrentName = false;
   bool loaded = false;
   bool showFrequent = false;
+  bool keepTargetForeground = false;
   struct Known { std::wstring path, title; Symbol symbol; };
   std::vector<Known> known;
   bool pinned(const std::wstring &path) { return std::any_of(state.pins.begin(), state.pins.end(), [&](const auto &p) { return same(p, path); }); }
@@ -262,6 +467,18 @@ struct Popup {
       mode = mode == requested ? MenuMode::Navigate : requested;
       build(current); return true;
     };
+    if (keepTargetForeground) {
+      root->keepAnchorForeground = [this](unsigned selected) {
+        const auto found = commands.find(selected);
+        if (found == commands.end()) return false;
+        const auto kind = found->second.kind;
+        return kind == Kind::Open || kind == Kind::Pin || kind == Kind::Unpin ||
+               kind == Kind::Copy || kind == Kind::Move ||
+               kind == Kind::Recent || kind == Kind::Frequent;
+      };
+    } else {
+      root->keepAnchorForeground = {};
+    }
   }
 };
 }
@@ -362,6 +579,7 @@ int menu(HINSTANCE instance, HWND target, HWND view, POINT point) {
         popup.mode = mode; popup.selectedCount = selectedCount;
         popup.showCurrentName = showCurrentName;
         popup.showFrequent = showFrequent;
+        popup.keepTargetForeground = !desktop;
         popup.canCopy = transfer::supports(selection.Get(), MenuMode::Copy);
         popup.canMove = transfer::supports(selection.Get(), MenuMode::Move);
         popup.build(current);
@@ -382,18 +600,24 @@ int menu(HINSTANCE instance, HWND target, HWND view, POINT point) {
         if (answer == IDYES) clearHistory();
         repeat = true;
       } else if (command.kind == Kind::Open || command.kind == Kind::NewWindow) {
-        const bool available = directoryAvailable(command.path);
+        const auto prepared = prepareDirectory(command.path);
         if (!currentRequest()) break;
-        if (!available) throw fn::Error{lang::text(L"该文件夹不存在、无权访问或响应超时。置顶记录已保留。")};
+        if (!prepared.available) throw fn::Error{lang::text(L"该文件夹不存在、无权访问或响应超时。置顶记录已保留。")};
+        std::wstring targetPath = prepared.resolvedPath;
         PIDLIST_ABSOLUTE parsed = nullptr;
-        const auto parsedResult = SHParseDisplayName(command.path.c_str(), nullptr, &parsed, 0, nullptr);
+        HRESULT parsedResult = parseFolderIdList(targetPath, &parsed);
+        if ((FAILED(parsedResult) || !parsed) && !prepared.uncFallback.empty() && !same(targetPath, prepared.uncFallback)) {
+          if (parsed) { CoTaskMemFree(parsed); parsed = nullptr; }
+          parsedResult = parseFolderIdList(prepared.uncFallback, &parsed);
+          if (SUCCEEDED(parsedResult) && parsed) targetPath = prepared.uncFallback;
+        }
         struct ParsedId {
           PIDLIST_ABSOLUTE value;
           ~ParsedId() { CoTaskMemFree(value); }
           PIDLIST_ABSOLUTE get() const noexcept { return value; }
         } id{parsed};
         if (!currentRequest()) break;
-        if (FAILED(parsedResult)) throw fn::Error{lang::text(L"无法打开这个文件夹。")};
+        if (FAILED(parsedResult) || !id.get()) throw fn::Error{lang::text(L"无法打开这个文件夹。")};
         if (mode != MenuMode::Navigate) {
           if (!selection || !browserFor(target, view) || !transfer::supports(selection.Get(), mode)) break;
           ComPtr<IShellItem> destination;
@@ -407,7 +631,11 @@ int menu(HINSTANCE instance, HWND target, HWND view, POINT point) {
         }
         bool ok = false;
         if (desktop || command.kind == Kind::NewWindow) {
-          SHELLEXECUTEINFOW execute{sizeof(execute)}; execute.fMask = SEE_MASK_IDLIST; execute.lpIDList = id.get(); execute.nShow = SW_SHOWNORMAL;
+          SHELLEXECUTEINFOW execute{sizeof(execute)};
+          execute.fMask = SEE_MASK_IDLIST;
+          execute.lpVerb = L"open";
+          execute.lpIDList = id.get();
+          execute.nShow = SW_SHOWNORMAL;
           ok = ShellExecuteExW(&execute) != FALSE;
         } else if (isExplorer(target)) {
           auto browser = browserFor(target, view);
@@ -416,10 +644,18 @@ int menu(HINSTANCE instance, HWND target, HWND view, POINT point) {
             SetForegroundWindow(target);
             if (!currentRequest()) break;
             ok = SUCCEEDED(browser->BrowseObject(id.get(), SBSP_ABSOLUTE | SBSP_SAMEBROWSER));
+            if (!ok && !prepared.uncFallback.empty() && !same(targetPath, prepared.uncFallback)) {
+              PIDLIST_ABSOLUTE fallbackParsed = nullptr;
+              if (SUCCEEDED(parseFolderIdList(prepared.uncFallback, &fallbackParsed)) && fallbackParsed) {
+                ParsedId fallbackId{fallbackParsed};
+                if (currentRequest())
+                  ok = SUCCEEDED(browser->BrowseObject(fallbackId.get(), SBSP_ABSOLUTE | SBSP_SAMEBROWSER));
+              }
+            }
           }
-        } else if (legacy::isDialog(target)) ok = legacy::navigate(target, command.path, request);
+        } else if (legacy::isDialog(target)) ok = legacy::navigate(target, targetPath, request);
         else {
-          const auto navigated = dialog::navigate(target, command.path, request);
+          const auto navigated = dialog::navigate(target, targetPath, request);
           if (!currentRequest()) break;
           if (navigated != dialog::NavigateResult::Success) throw fn::Error{dialog::failureMessage(navigated)};
           ok = true;

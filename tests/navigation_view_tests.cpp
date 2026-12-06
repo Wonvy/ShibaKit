@@ -552,6 +552,149 @@ void tabWheelInput(IsolatedSettings &settings) {
   }
   UnregisterClassW(bandClass.lpszClassName, cls.hInstance); UnregisterClassW(viewClass.lpszClassName, cls.hInstance); UnregisterClassW(cls.lpszClassName, cls.hInstance);
 }
+void doubleClickResilience(IsolatedSettings &settings) {
+  // 1. Spatial tolerance and native double-click interval grace.
+  check(viewnav::leftClickWithin({100, 100}, {106, 106}), "6px press jitter stays within left-click slop");
+  check(!viewnav::leftClickWithin({100, 100}, {100 + viewnav::leftDragSlopX() + 1, 100}),
+        "movement beyond drag slop cancels left click");
+  navigation::Click first{{100, 100}, 1000, reinterpret_cast<HWND>(1), reinterpret_cast<HWND>(2), true};
+  navigation::Click second = first;
+  second.time = 1200;
+  second.point = {106, 105};
+  check(viewnav::matchesDoubleClick(first, second, false), "6px between blank clicks still matches double-click");
+  second.point = {100 + viewnav::doubleClickMatchWidth() / 2 + 1, 100};
+  check(!viewnav::matchesDoubleClick(first, second, false), "distant blank clicks do not match double-click");
+  second.point = {102, 102};
+  const UINT interval = GetDoubleClickTime();
+  second.time = first.time + interval + 100;
+  check(!viewnav::matchesDoubleClick(first, second, false), "non-native click beyond double-click interval is rejected");
+  check(viewnav::matchesDoubleClick(first, second, true), "OS-confirmed WM_LBUTTONDBLCLK tolerates slight release lag");
+  second.blank = false;
+  check(!viewnav::matchesDoubleClick(first, second, true), "non-blank second click is always rejected");
+
+  // 2. UIA surface and grouped-folder body classification.
+  check(viewnav::isItemsViewSurface(UIA_ListControlTypeId, L"UIItemsView", L"ItemsView"), "UIItemsView list is blank surface");
+  check(viewnav::isItemsViewSurface(UIA_ListControlTypeId, L"SysListView32", L""), "SysListView32 is blank surface");
+  check(!viewnav::isItemsViewSurface(UIA_ListItemControlTypeId, L"UIItem", L""), "file item is never blank surface");
+  check(viewnav::isPassiveBlankDescendant(UIA_TextControlTypeId), "empty-folder label is passive descendant");
+  check(!viewnav::isPassiveBlankDescendant(UIA_ListItemControlTypeId), "file item cannot be traversed");
+  check(!viewnav::isPassiveBlankDescendant(UIA_HeaderControlTypeId), "column header cannot be traversed");
+  check(!viewnav::isPassiveBlankDescendant(UIA_ScrollBarControlTypeId), "scrollbar cannot be traversed");
+  check(!viewnav::isPassiveBlankDescendant(UIA_GroupControlTypeId), "group container cannot be traversed from child text");
+
+  viewnav::GroupLayoutInfo group{};
+  group.expanded = true;
+  group.sawHeader = true;
+  group.headerBottom = 140;
+  group.sawVisibleItem = true;
+  group.minItemTop = 148;
+  check(!viewnav::isGroupBodyPoint({220, 120}, group), "group header text/row is rejected");
+  check(!viewnav::isGroupBodyPoint({220, 140}, group), "group header bottom edge is rejected");
+  check(!viewnav::isGroupBodyPoint({220, 144}, group), "margin above first group item is rejected");
+  check(viewnav::isGroupBodyPoint({220, 160}, group), "blank space beside/below items in expanded group is accepted");
+  group.collapsed = true;
+  check(!viewnav::isGroupBodyPoint({220, 160}, group), "collapsed group is rejected");
+  viewnav::GroupLayoutInfo scrolledGroup{};
+  scrolledGroup.expanded = true;
+  scrolledGroup.sawHeader = true;
+  scrolledGroup.headerBottom = 120;
+  check(viewnav::isGroupBodyPoint({220, 200}, scrolledGroup), "expanded group body below visible header is accepted");
+  viewnav::GroupLayoutInfo unknownGroup{};
+  check(!viewnav::isGroupBodyPoint({220, 200}, unknownGroup), "group without layout evidence is rejected");
+
+  // 3. Controller gesture resilience, late DirectUIHWND attach, and rapid-click consume.
+  WNDCLASSW directUiCls{};
+  directUiCls.lpfnWndProc = DefWindowProcW;
+  directUiCls.hInstance = GetModuleHandleW(nullptr);
+  directUiCls.lpszClassName = L"DirectUIHWND";
+  const bool registeredDirectUi = RegisterClassW(&directUiCls) != 0;
+  settings.set(navigation::Action::Parent);
+  {
+    Window frame, surface(frame.handle);
+    FakeView view; view.window = surface.handle;
+    FakeBrowser browser; browser.active = &view;
+    Attached controller; controller.value = viewnav::attach(frame.handle, &browser);
+    check(controller.value && viewnav::hasView(controller.value), "attach double-click resilience controller");
+    struct InputScope {
+      InputScope(HWND f, HWND v) { isolatedMiddle = true; middleForeground = f; middleView = v; middleModifier = 0; }
+      ~InputScope() { isolatedMiddle = false; middleForeground = middleView = nullptr; middleModifier = 0; }
+    } input(frame.handle, surface.handle);
+
+    // Late-created DirectUIHWND inside view is attached synchronously on WM_SETCURSOR.
+    if (registeredDirectUi) {
+      Window lateDirectUi(surface.handle, L"DirectUIHWND");
+      check(!GetPropW(lateDirectUi.handle, L"ShibaKit.Navigation.ViewOwner.v2"),
+            "late DirectUIHWND starts unattached before refresh");
+      SendMessageW(surface.handle, WM_SETCURSOR, reinterpret_cast<WPARAM>(lateDirectUi.handle),
+                   MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+      check(GetPropW(lateDirectUi.handle, L"ShibaKit.Navigation.ViewOwner.v2") == controller.value,
+            "WM_SETCURSOR attaches late DirectUIHWND before click arrives");
+    }
+
+    // Spurious parent notifications and activation must not bump epoch between clicks.
+    const auto epochBefore = controller.value->target->epoch.load();
+    SendMessageW(surface.handle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 20));
+    SendMessageW(surface.handle, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(26, 25));
+    SendMessageW(surface.handle, WM_LBUTTONUP, 0, MAKELPARAM(26, 25));
+    check(controller.value->target->epoch.load() == epochBefore,
+          "6px jitter during left click does not reset gesture epoch");
+    SendMessageW(frame.handle, WM_ACTIVATE, WA_CLICKACTIVE, 0);
+    SendMessageW(frame.handle, WM_SHOWWINDOW, TRUE, 0);
+    SendMessageW(frame.handle, WM_PARENTNOTIFY, MAKEWPARAM(WM_CREATE, 0), 0);
+    SendMessageW(surface.handle, WM_PARENTNOTIFY, MAKEWPARAM(WM_DESTROY, 0), 0);
+    check(controller.value->target->epoch.load() == epochBefore,
+          "click activation and child notifications do not invalidate pending blank click");
+
+    // Losing focus or hiding the window must still reset gesture epoch.
+    SendMessageW(frame.handle, WM_ACTIVATE, WA_INACTIVE, 0);
+    check(controller.value->target->epoch.load() == epochBefore + 1, "deactivation resets pending double-click");
+    const auto epochAfterInactive = controller.value->target->epoch.load();
+    SendMessageW(frame.handle, WM_SHOWWINDOW, FALSE, 0);
+    check(controller.value->target->epoch.load() == epochAfterInactive + 1, "hiding frame resets pending double-click");
+
+    // Large drag (including returning to origin or release-only jump) must cancel click.
+    const auto epochBeforeDrag = controller.value->target->epoch.load();
+    const int bigDrag = viewnav::leftDragSlopX() + 10;
+    SendMessageW(surface.handle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 20));
+    SendMessageW(surface.handle, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(20 + bigDrag, 20));
+    SendMessageW(surface.handle, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(20, 20));
+    SendMessageW(surface.handle, WM_LBUTTONUP, 0, MAKELPARAM(20, 20));
+    check(controller.value->target->epoch.load() > epochBeforeDrag, "drag and return cancels blank click");
+    const auto epochBeforeJump = controller.value->target->epoch.load();
+    SendMessageW(surface.handle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 20));
+    SendMessageW(surface.handle, WM_LBUTTONUP, 0, MAKELPARAM(20 + bigDrag, 20));
+    check(controller.value->target->epoch.load() > epochBeforeJump, "large jump on release cancels blank click");
+
+    // Completed blank double-click still navigates even if a rapid 3rd press has begun,
+    // unless the user is actively dragging.
+    {
+      std::lock_guard lock(controller.value->target->mutex);
+      controller.value->target->ready.push_back(
+          {{{20, 20}, GetTickCount(), frame.handle, surface.handle, true},
+           controller.value->target->epoch.load(), navigation::Action::Parent, true});
+    }
+    middleModifier = VK_LBUTTON;
+    SendMessageW(frame.handle, viewnav::resultMessage(), controller.value->target->token, 0);
+    middleModifier = 0;
+    check(browser.navigations == 1, "completed blank double-click navigates during rapid next press");
+
+    SendMessageW(surface.handle, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(20, 20));
+    SendMessageW(surface.handle, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(20 + bigDrag, 20));
+    {
+      std::lock_guard lock(controller.value->target->mutex);
+      controller.value->target->ready.push_back(
+          {{{20, 20}, GetTickCount(), frame.handle, surface.handle, true},
+           controller.value->target->epoch.load(), navigation::Action::Parent, true});
+    }
+    SendMessageW(frame.handle, viewnav::resultMessage(), controller.value->target->token, 0);
+    check(browser.navigations == 1, "active drag suppresses queued double-click navigation");
+
+    controller.reset();
+    check(waitForWorkers(0), "resilience test releases query worker");
+  }
+  if (registeredDirectUi)
+    UnregisterClassW(directUiCls.lpszClassName, directUiCls.hInstance);
+}
 } // namespace
 int main() {
   HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -567,7 +710,8 @@ int main() {
     tabIsolation(settings);
     middleInput(settings);
     tabWheelInput(settings);
-    std::cout << "PASS " << checks << " shell navigation, settings, worker, controller lifecycle, middle-input and tab-wheel checks\n";
+    doubleClickResilience(settings);
+    std::cout << "PASS " << checks << " shell navigation, settings, worker, controller lifecycle, middle-input, tab-wheel and double-click resilience checks\n";
   } catch (const std::exception &e) {
     std::cerr << "FAIL after " << checks << " checks: " << e.what() << "\n";
     result = 1;

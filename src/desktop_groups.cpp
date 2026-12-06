@@ -832,7 +832,11 @@ LRESULT CALLBACK Desktop::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
       if (!enabled()) PostMessageW(window, WM_CLOSE, 0, 0);
       else {
         if (!desktop->ensureHost()) return 0;
-        desktop->lower();
+        const bool externalPointerDrag = !desktop->dragging &&
+            !std::any_of(desktop->panels.begin(), desktop->panels.end(),
+                         [](const auto &panel) { return panel->movingOrSizing; }) &&
+            ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
+        if (!externalPointerDrag) desktop->lower();
         if (!desktop->headerTimerRunning && !desktop->boxesHidden) {
           POINT cursor{};
           if (GetCursorPos(&cursor)) {
