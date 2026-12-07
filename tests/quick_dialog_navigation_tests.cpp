@@ -568,6 +568,9 @@ void inProcessNavigation() {
     Request request;
     simulation.inProcSucceeds = true;
     check(request.run() == Result::Success, "in-process ShellBrowser/IFileDialog navigation succeeds directly");
+    check(quick::dialog::lastInProcessPickedUp() && SUCCEEDED(quick::dialog::lastInProcessHResult()) &&
+          quick::dialog::lastInProcessMethod() == static_cast<unsigned>(quick::dialog::hook::Method::FileDialogSetFolder),
+          "in-process diagnostics record pickup, S_OK and method");
     check(simulation.inProcCalls == 1 && simulation.inProcTarget == targetWindow() &&
           simulation.inProcPid == simulation.process && simulation.inProcThread == simulation.thread &&
           simulation.inProcPath == L"D:\\测试 folder\\目标",

@@ -284,17 +284,50 @@ int main() {
           "mapped drive root rewrites cleanly to UNC share root");
     check(quick::rewriteMappedDriveToUnc(L"\\\\nas\\share\\Docs", L"\\\\nas\\share").empty(),
           "UNC path is not rewritten as mapped drive");
+    check(quick::uncShareRoot(L"\\\\nas\\share\\Docs\\2026") == L"\\\\nas\\share",
+          "UNC subfolder extracts server and share root");
+    check(quick::uncShareRoot(L"\\\\nas\\share") == L"\\\\nas\\share" &&
+          quick::uncShareRoot(L"\\\\nas\\share\\") == L"\\\\nas\\share",
+          "UNC share root normalizes with or without trailing slash");
+    check(quick::uncShareRoot(L"\\\\nas\\").empty() &&
+          quick::uncShareRoot(L"\\\\nas\\\\sub").empty() &&
+          quick::uncShareRoot(L"\\\\?\\C:\\Work").empty() &&
+          quick::uncShareRoot(L"W:\\Docs").empty(),
+          "invalid or non-UNC paths return empty UNC share root");
+    const auto localDrive = quick::drivePrefix(path);
+    if (!localDrive.empty()) {
+      const auto localInfo = quick::queryMappedDrive(localDrive);
+      check(!localInfo.isNetwork && !localInfo.mappedInSession && localInfo.driveType == DRIVE_FIXED,
+            "local fixed drive skips network provider queries");
+    }
     const wchar_t remoteShare[] = L"\\\\nas\\share\\";
     check(RegSetKeyValueW(HKEY_CURRENT_USER, L"Network\\W", L"RemotePath", REG_SZ,
                           remoteShare, sizeof(remoteShare)) == ERROR_SUCCESS, "store isolated persistent mapping");
     check(quick::mappedRemotePathFromRegistry(L'w') == L"\\\\nas\\share",
           "persistent network mapping resolves from HKCU\\Network");
     check(quick::mappedRemotePathFromRegistry(L'Q').empty(), "unmapped drive letter returns empty remote path");
+    const auto probeLive = quick::probeDirectory(path, true);
+    check(probeLive.ok && !probeLive.notDirectory && probeLive.attrError == NO_ERROR && probeLive.ioError == NO_ERROR,
+          "live directory IO probe succeeds cleanly on existing directory");
+    const auto probeMissing = quick::probeDirectory(path + L"\\__nonexistent_shibakit_dir__", false);
+    check(!probeMissing.ok && !probeMissing.notDirectory && probeMissing.attrError != NO_ERROR,
+          "missing directory probe records Win32 attribute error");
+    const std::wstring probeFile = path + L"\\shibakit_probe_file_test.tmp";
+    if (HANDLE f = CreateFileW(probeFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        f != INVALID_HANDLE_VALUE) {
+      CloseHandle(f);
+      const auto fileProbe = quick::probeDirectory(probeFile, false);
+      DeleteFileW(probeFile.c_str());
+      check(!fileProbe.ok && fileProbe.notDirectory, "regular file is rejected as non-directory");
+    }
     const auto preparedLocal = quick::prepareDirectory(path);
-    check(preparedLocal.available && quick::same(preparedLocal.resolvedPath, path),
+    check(preparedLocal.available && !preparedLocal.timedOut && !preparedLocal.cancelled &&
+          !preparedLocal.isNetwork && quick::same(preparedLocal.resolvedPath, path),
           "existing local directory prepares cleanly");
     const auto preparedMissing = quick::prepareDirectory(path + L"\\__nonexistent_shibakit_dir__");
-    check(!preparedMissing.available, "missing directory is rejected before Shell navigation");
+    check(!preparedMissing.available && !preparedMissing.timedOut && !preparedMissing.cancelled &&
+          preparedMissing.initialAttrError != NO_ERROR,
+          "missing directory is rejected before Shell navigation with Win32 error details");
 
     std::cout << "PASS " << checks << " desktop menu assertions: folder opening, current folder, history, cancellation, mapped-drive resolution\n";
   } catch (const std::exception &error) { std::cerr << "FAIL " << checks << ": " << error.what() << '\n'; result = 1; }

@@ -252,11 +252,15 @@ HWND addressControl(HWND target) {
 }
 
 std::atomic<unsigned> lastMethod{0};
+std::atomic<long> lastHookHr{static_cast<long>(E_FAIL)};
+std::atomic<bool> lastHookPickedUp{false};
 
 #ifdef QUICK_DIALOG_INPROC_NAVIGATOR
 template <class CurrentPred>
 bool tryNavigateInProcess(HWND target, DWORD pid, DWORD thread, const std::wstring &path, const CurrentPred &) {
   const bool ok = QUICK_DIALOG_INPROC_NAVIGATOR(target, pid, thread, path);
+  lastHookPickedUp.store(true, std::memory_order_relaxed);
+  lastHookHr.store(static_cast<long>(ok ? S_OK : E_FAIL), std::memory_order_relaxed);
   lastMethod.store(ok ? static_cast<unsigned>(hook::Method::FileDialogSetFolder) : 0u, std::memory_order_relaxed);
   return ok;
 }
@@ -353,19 +357,28 @@ bool tryNavigateInProcess(HWND target, DWORD pid, DWORD thread, const std::wstri
     const ULONGLONG elapsed = GetTickCount64() - started;
     const bool pickedUp = InterlockedCompareExchange(&payload->handled, 0, 0) != 0;
     if (!pickedUp && (elapsed >= 400 || !current())) break;
-    if (pickedUp && elapsed >= 3000) break;
+    if (pickedUp && elapsed >= 6000) break;
     Sleep(2);
   }
-  const bool ok = InterlockedCompareExchange(&payload->done, 0, 0) != 0 &&
-                  SUCCEEDED(static_cast<HRESULT>(payload->hr));
+  const bool pickedUp = InterlockedCompareExchange(&payload->handled, 0, 0) != 0;
+  const bool done = InterlockedCompareExchange(&payload->done, 0, 0) != 0;
+  const HRESULT hr = done ? static_cast<HRESULT>(payload->hr)
+                          : (pickedUp ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : HRESULT_FROM_WIN32(ERROR_NOT_READY));
+  const bool ok = done && SUCCEEDED(hr);
+  lastHookPickedUp.store(pickedUp, std::memory_order_relaxed);
+  lastHookHr.store(static_cast<long>(hr), std::memory_order_relaxed);
   lastMethod.store(ok ? payload->method : 0u, std::memory_order_relaxed);
   return ok;
 }
 #endif
 }
 unsigned lastInProcessMethod() noexcept { return lastMethod.load(std::memory_order_relaxed); }
+HRESULT lastInProcessHResult() noexcept { return static_cast<HRESULT>(lastHookHr.load(std::memory_order_relaxed)); }
+bool lastInProcessPickedUp() noexcept { return lastHookPickedUp.load(std::memory_order_relaxed); }
 NavigateResult navigate(HWND target, const std::wstring &path, const detail::MenuRequest &request) {
   lastMethod.store(0u, std::memory_order_relaxed);
+  lastHookHr.store(static_cast<long>(E_FAIL), std::memory_order_relaxed);
+  lastHookPickedUp.store(false, std::memory_order_relaxed);
   DWORD pid = 0;
   const DWORD thread = GetWindowThreadProcessId(target, &pid);
   auto current = [&] {

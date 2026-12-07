@@ -18,9 +18,12 @@
 #include <winnetwk.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cwctype>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -100,20 +103,37 @@ std::wstring rewriteMappedDriveToUnc(const std::wstring &path, const std::wstrin
   if (suffix == L"\\") return base;
   return base + suffix;
 }
+std::wstring uncShareRoot(const std::wstring &path) {
+  if (!path.starts_with(L"\\\\") || path.starts_with(L"\\\\?\\") || path.size() <= 4) return {};
+  const size_t shareSep = path.find(L'\\', 2);
+  if (shareSep == std::wstring::npos || shareSep == 2 || shareSep + 1 >= path.size()) return {};
+  const size_t end = path.find(L'\\', shareSep + 1);
+  const size_t rootEnd = end == std::wstring::npos ? path.size() : end;
+  if (rootEnd <= shareSep + 1) return {};
+  return path.substr(0, rootEnd);
+}
 struct MappedDriveInfo {
   bool isNetwork = false;
   bool disconnected = false;
   bool mappedInSession = false;
+  DWORD driveType = DRIVE_UNKNOWN;
+  DWORD wnetError = NO_ERROR;
   std::wstring remoteRoot;
 };
 MappedDriveInfo queryMappedDrive(const std::wstring &drive) {
   MappedDriveInfo info{};
   if (drive.size() != 2 || drive[1] != L':') return info;
   const std::wstring root = drive + L"\\";
-  if (GetDriveTypeW(root.c_str()) == DRIVE_REMOTE) info.isNetwork = true;
+  info.driveType = GetDriveTypeW(root.c_str());
+  if (info.driveType == DRIVE_FIXED || info.driveType == DRIVE_REMOVABLE ||
+      info.driveType == DRIVE_CDROM || info.driveType == DRIVE_RAMDISK) {
+    return info;
+  }
+  if (info.driveType == DRIVE_REMOTE) info.isNetwork = true;
   wchar_t remote[1024]{};
   DWORD len = ARRAYSIZE(remote);
   const DWORD res = WNetGetConnectionW(drive.c_str(), remote, &len);
+  info.wnetError = res;
   if (res == NO_ERROR) {
     info.isNetwork = true;
     info.mappedInSession = true;
@@ -125,9 +145,12 @@ MappedDriveInfo queryMappedDrive(const std::wstring &drive) {
     info.remoteRoot = remote;
   } else if (res == ERROR_MORE_DATA && len > 0 && len <= 32768) {
     std::wstring wide(len, L'\0');
-    if (WNetGetConnectionW(drive.c_str(), wide.data(), &len) == NO_ERROR) {
+    const DWORD res2 = WNetGetConnectionW(drive.c_str(), wide.data(), &len);
+    info.wnetError = res2;
+    if (res2 == NO_ERROR || res2 == ERROR_CONNECTION_UNAVAIL) {
       wide.resize(wcslen(wide.c_str()));
       info.isNetwork = true;
+      info.disconnected = res2 == ERROR_CONNECTION_UNAVAIL;
       info.mappedInSession = true;
       info.remoteRoot = std::move(wide);
     }
@@ -141,57 +164,142 @@ MappedDriveInfo queryMappedDrive(const std::wstring &drive) {
   }
   return info;
 }
-bool restoreMappedDrive(const std::wstring &drive, const MappedDriveInfo &info) {
-  if (drive.size() != 2 || drive[1] != L':' || !info.mappedInSession) return false;
-  using RestoreFn = DWORD (WINAPI *)(HWND, LPWSTR, BOOL);
-  HMODULE mpr = GetModuleHandleW(L"mpr.dll");
-  if (!mpr) mpr = LoadLibraryW(L"mpr.dll");
-  if (mpr) {
-    if (auto restore = reinterpret_cast<RestoreFn>(GetProcAddress(mpr, "WNetRestoreSingleConnectionW"))) {
-      std::wstring device = drive;
-      const DWORD r = restore(nullptr, device.data(), FALSE);
-      if (r == NO_ERROR || r == ERROR_ALREADY_ASSIGNED) return true;
+DWORD reconnectShareRoot(const std::wstring &remoteRoot) {
+  std::wstring share = uncShareRoot(remoteRoot);
+  if (share.empty()) return ERROR_INVALID_NAME;
+  NETRESOURCEW nr{};
+  nr.dwType = RESOURCETYPE_DISK;
+  nr.lpLocalName = nullptr;
+  nr.lpRemoteName = share.data();
+  return WNetAddConnection2W(&nr, nullptr, nullptr, CONNECT_TEMPORARY);
+}
+struct RestoreOutcome {
+  bool ok = false;
+  bool attempted = false;
+  bool shareConnectAttempted = false;
+  DWORD restoreError = NO_ERROR;
+  DWORD addLocalError = NO_ERROR;
+  DWORD shareConnectError = NO_ERROR;
+};
+RestoreOutcome restoreMappedDrive(const std::wstring &drive, const MappedDriveInfo &info, bool forceShareReconnect) {
+  RestoreOutcome outcome{};
+  if (drive.size() != 2 || drive[1] != L':') return outcome;
+  if (info.mappedInSession && (info.disconnected || !forceShareReconnect)) {
+    using RestoreFn = DWORD (WINAPI *)(HWND, LPWSTR, BOOL);
+    HMODULE mpr = GetModuleHandleW(L"mpr.dll");
+    if (!mpr) mpr = LoadLibraryW(L"mpr.dll");
+    if (mpr) {
+      if (auto restore = reinterpret_cast<RestoreFn>(GetProcAddress(mpr, "WNetRestoreSingleConnectionW"))) {
+        std::wstring device = drive;
+        outcome.attempted = true;
+        outcome.restoreError = restore(nullptr, device.data(), FALSE);
+        if (outcome.restoreError == NO_ERROR) {
+          outcome.ok = true;
+          return outcome;
+        }
+      }
+    }
+    if (!info.remoteRoot.empty() && outcome.restoreError != ERROR_ALREADY_ASSIGNED) {
+      std::wstring local = drive;
+      std::wstring remote = info.remoteRoot;
+      NETRESOURCEW nr{};
+      nr.dwType = RESOURCETYPE_DISK;
+      nr.lpLocalName = local.data();
+      nr.lpRemoteName = remote.data();
+      outcome.attempted = true;
+      outcome.addLocalError = WNetAddConnection2W(&nr, nullptr, nullptr, 0);
+      if (outcome.addLocalError == NO_ERROR) {
+        outcome.ok = true;
+        return outcome;
+      }
     }
   }
-  if (!info.remoteRoot.empty()) {
-    std::wstring local = drive;
-    std::wstring remote = info.remoteRoot;
-    NETRESOURCEW nr{};
-    nr.dwType = RESOURCETYPE_DISK;
-    nr.lpLocalName = local.data();
-    nr.lpRemoteName = remote.data();
-    const DWORD r = WNetAddConnection2W(&nr, nullptr, nullptr, 0);
-    if (r == NO_ERROR || r == ERROR_ALREADY_ASSIGNED || r == ERROR_DEVICE_ALREADY_REMEMBERED)
-      return true;
+  // WNetRestoreSingleConnectionW returns ERROR_ALREADY_ASSIGNED without
+  // reconnecting a stale SMB session on an already-assigned drive letter, and
+  // elevated tokens lack the non-elevated drive mapping altogether. A
+  // deviceless CONNECT_TEMPORARY connection wakes/re-authenticates the share.
+  if (!info.remoteRoot.empty() && (!outcome.ok || forceShareReconnect)) {
+    outcome.attempted = true;
+    outcome.shareConnectAttempted = true;
+    outcome.shareConnectError = reconnectShareRoot(info.remoteRoot);
+    if (outcome.shareConnectError == NO_ERROR ||
+        outcome.shareConnectError == ERROR_ALREADY_ASSIGNED ||
+        outcome.shareConnectError == ERROR_SESSION_CREDENTIAL_CONFLICT) {
+      outcome.ok = true;
+    }
   }
-  return false;
+  return outcome;
 }
-bool probeDirectory(const std::wstring &candidate, bool verifyLiveIo) {
+struct ProbeOutcome {
+  bool ok = false;
+  bool notDirectory = false;
+  DWORD attrError = NO_ERROR;
+  DWORD ioError = NO_ERROR;
+};
+ProbeOutcome probeDirectory(const std::wstring &candidate, bool verifyLiveIo) {
+  ProbeOutcome outcome{};
   const auto extended = toExtendedPath(candidate);
-  const DWORD attributes = GetFileAttributesW(extended.c_str());
-  if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
-    return false;
-  if (!verifyLiveIo) return true;
+  std::wstring probePath = extended;
+  DWORD attributes = GetFileAttributesW(extended.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES) {
+    outcome.attrError = GetLastError();
+    if (candidate.size() < MAX_PATH && candidate != extended) {
+      const DWORD plainAttrs = GetFileAttributesW(candidate.c_str());
+      if (plainAttrs != INVALID_FILE_ATTRIBUTES) {
+        attributes = plainAttrs;
+        probePath = candidate;
+        outcome.attrError = NO_ERROR;
+      }
+    }
+  }
+  if (attributes == INVALID_FILE_ATTRIBUTES) return outcome;
+  if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    outcome.notDirectory = true;
+    return outcome;
+  }
+  if (!verifyLiveIo) {
+    outcome.ok = true;
+    return outcome;
+  }
   // Network/mapped folders can return cached attributes even after an SMB
   // session drops, causing Explorer to pop up "Location is not available".
   // Opening the directory handle verifies and wakes the live connection first.
-  HANDLE handle = CreateFileW(extended.c_str(), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  constexpr DWORD shareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  HANDLE handle = CreateFileW(probePath.c_str(), FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+                              shareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
   if (handle != INVALID_HANDLE_VALUE) {
     CloseHandle(handle);
-    return true;
+    outcome.ok = true;
+    return outcome;
   }
-  if (GetLastError() == ERROR_ACCESS_DENIED) {
-    handle = CreateFileW(extended.c_str(), FILE_READ_ATTRIBUTES,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  DWORD err = GetLastError();
+  auto shouldFallbackAccess = [](DWORD e) {
+    return e == ERROR_ACCESS_DENIED || e == ERROR_INVALID_PARAMETER ||
+           e == ERROR_NOT_SUPPORTED || e == ERROR_PRIVILEGE_NOT_HELD ||
+           e == ERROR_SHARING_VIOLATION;
+  };
+  if (shouldFallbackAccess(err)) {
+    handle = CreateFileW(probePath.c_str(), FILE_READ_ATTRIBUTES,
+                         shareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (handle != INVALID_HANDLE_VALUE) {
       CloseHandle(handle);
-      return true;
+      outcome.ok = true;
+      return outcome;
+    }
+    err = GetLastError();
+    if (shouldFallbackAccess(err)) {
+      handle = CreateFileW(probePath.c_str(), 0,
+                           shareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+      if (handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle);
+        outcome.ok = true;
+        return outcome;
+      }
+      err = GetLastError();
     }
   }
-  return false;
+  outcome.ioError = err;
+  return outcome;
 }
 struct Scan {
   std::mutex mutex; std::condition_variable ready;
@@ -215,11 +323,21 @@ std::shared_ptr<Scan> scan(const std::wstring &path) {
         if (!drive.empty()) {
           const auto mapped = queryMappedDrive(drive);
           if (mapped.isNetwork) {
-            if (mapped.mappedInSession && restoreMappedDrive(drive, mapped))
+            const auto restored = restoreMappedDrive(drive, mapped, true);
+            if (mapped.mappedInSession && restored.ok)
               find = openFind(path, entry);
             if (find == INVALID_HANDLE_VALUE && !mapped.remoteRoot.empty()) {
               const auto unc = rewriteMappedDriveToUnc(path, mapped.remoteRoot);
               if (!unc.empty()) find = openFind(unc, entry);
+            }
+          }
+        } else if (path.starts_with(L"\\\\")) {
+          const auto share = uncShareRoot(path);
+          if (!share.empty()) {
+            const DWORD connected = reconnectShareRoot(share);
+            if (connected == NO_ERROR || connected == ERROR_ALREADY_ASSIGNED ||
+                connected == ERROR_SESSION_CREDENTIAL_CONFLICT) {
+              find = openFind(path, entry);
             }
           }
         }
@@ -247,47 +365,157 @@ std::shared_ptr<Scan> scan(const std::wstring &path) {
 }
 struct PreparedDirectory {
   bool available = false;
+  bool cancelled = false;
+  bool timedOut = false;
+  bool isNetwork = false;
+  bool mappedDisconnected = false;
+  bool mappedInSession = false;
+  bool restoredConnection = false;
+  bool usedUncFallback = false;
+  bool initialNotDirectory = false;
+  DWORD elapsedMs = 0;
+  DWORD timeoutMs = 0;
+  DWORD driveType = DRIVE_UNKNOWN;
+  DWORD wnetError = NO_ERROR;
+  DWORD initialAttrError = NO_ERROR;
+  DWORD initialIoError = NO_ERROR;
+  DWORD restoreError = NO_ERROR;
+  DWORD addLocalError = NO_ERROR;
+  DWORD shareConnectError = NO_ERROR;
+  DWORD retryAttrError = NO_ERROR;
+  DWORD retryIoError = NO_ERROR;
+  DWORD uncAttrError = NO_ERROR;
+  DWORD uncIoError = NO_ERROR;
+  std::wstring stage;
+  std::wstring remoteRoot;
   std::wstring resolvedPath;
   std::wstring uncFallback;
 };
-PreparedDirectory prepareDirectory(const std::wstring &path) {
+PreparedDirectory prepareDirectory(const std::wstring &path,
+                                   const std::function<bool()> &shouldContinue = {},
+                                   DWORD networkTimeoutMs = 15000,
+                                   DWORD localTimeoutMs = 4000) {
   struct ProbeState {
     std::mutex mutex;
     std::condition_variable ready;
+    std::atomic<bool> cancelled{false};
     bool done = false;
     PreparedDirectory result;
   };
   const auto drive = drivePrefix(path);
   const bool isUnc = path.starts_with(L"\\\\");
-  const bool likelyNetwork = isUnc || (!drive.empty() &&
-      (GetDriveTypeW((drive + L"\\").c_str()) == DRIVE_REMOTE || !mappedRemotePathFromRegistry(drive[0]).empty()));
+  const DWORD initialDriveType = drive.empty() ? DRIVE_UNKNOWN : GetDriveTypeW((drive + L"\\").c_str());
+  const bool localFixedDrive = initialDriveType == DRIVE_FIXED || initialDriveType == DRIVE_REMOVABLE ||
+                               initialDriveType == DRIVE_CDROM || initialDriveType == DRIVE_RAMDISK;
+  const bool likelyNetwork = isUnc || (!drive.empty() && !localFixedDrive &&
+      (initialDriveType == DRIVE_REMOTE || !mappedRemotePathFromRegistry(drive[0]).empty()));
+  const DWORD timeoutMs = likelyNetwork ? networkTimeoutMs : localTimeoutMs;
+  const ULONGLONG started = GetTickCount64();
   auto state = std::make_shared<ProbeState>();
-  std::thread([state, path, drive, isUnc] {
+  state->result.isNetwork = likelyNetwork;
+  state->result.driveType = initialDriveType;
+  state->result.timeoutMs = timeoutMs;
+  state->result.stage = L"start";
+  auto publishStage = [state](const wchar_t *stageName, const PreparedDirectory &snapshot) {
+    std::lock_guard lock(state->mutex);
+    state->result = snapshot;
+    state->result.stage = stageName;
+  };
+  std::thread([state, path, drive, isUnc, likelyNetwork, initialDriveType, timeoutMs, publishStage] {
     PreparedDirectory result{};
+    result.isNetwork = likelyNetwork;
+    result.driveType = initialDriveType;
+    result.timeoutMs = timeoutMs;
     try {
+      publishStage(L"query", result);
       const MappedDriveInfo mapped = drive.empty() ? MappedDriveInfo{} : queryMappedDrive(drive);
       const bool network = isUnc || mapped.isNetwork;
+      result.isNetwork = network;
+      result.mappedDisconnected = mapped.disconnected;
+      result.mappedInSession = mapped.mappedInSession;
+      result.driveType = mapped.driveType;
+      result.wnetError = mapped.wnetError;
+      result.remoteRoot = mapped.remoteRoot;
       if (!mapped.remoteRoot.empty())
         result.uncFallback = rewriteMappedDriveToUnc(path, mapped.remoteRoot);
-      if (mapped.disconnected)
-        restoreMappedDrive(drive, mapped);
-      if (probeDirectory(path, network)) {
-        result.available = true;
-        result.resolvedPath = path;
-      } else if (mapped.isNetwork) {
-        if (mapped.mappedInSession && !mapped.disconnected) {
-          restoreMappedDrive(drive, mapped);
-          if (probeDirectory(path, true)) {
+      bool attemptedShareReconnect = false;
+      if (mapped.disconnected && !state->cancelled.load(std::memory_order_relaxed)) {
+        publishStage(L"restore", result);
+        const auto restored = restoreMappedDrive(drive, mapped, false);
+        result.restoreError = restored.restoreError;
+        result.addLocalError = restored.addLocalError;
+        result.shareConnectError = restored.shareConnectError;
+        if (restored.ok) result.restoredConnection = true;
+        if (restored.shareConnectAttempted) attemptedShareReconnect = true;
+      }
+      if (!state->cancelled.load(std::memory_order_relaxed)) {
+        publishStage(L"probe", result);
+        const auto first = probeDirectory(path, network);
+        result.initialAttrError = first.attrError;
+        result.initialIoError = first.ioError;
+        result.initialNotDirectory = first.notDirectory;
+        if (first.ok) {
+          result.available = true;
+          result.resolvedPath = path;
+        }
+      }
+      if (!result.available && mapped.isNetwork && !state->cancelled.load(std::memory_order_relaxed)) {
+        if (!attemptedShareReconnect) {
+          publishStage(L"reconnect", result);
+          const auto restored = restoreMappedDrive(drive, mapped, true);
+          if (restored.restoreError != NO_ERROR) result.restoreError = restored.restoreError;
+          if (restored.addLocalError != NO_ERROR) result.addLocalError = restored.addLocalError;
+          if (restored.shareConnectAttempted) result.shareConnectError = restored.shareConnectError;
+          if (restored.ok) result.restoredConnection = true;
+        }
+        if (mapped.mappedInSession && !state->cancelled.load(std::memory_order_relaxed)) {
+          publishStage(L"retry", result);
+          const auto retried = probeDirectory(path, true);
+          result.retryAttrError = retried.attrError;
+          result.retryIoError = retried.ioError;
+          if (retried.ok) {
             result.available = true;
             result.resolvedPath = path;
           }
         }
-        if (!result.available && !result.uncFallback.empty() && probeDirectory(result.uncFallback, true)) {
-          result.available = true;
-          result.resolvedPath = result.uncFallback;
+        if (!result.available && !result.uncFallback.empty() && !state->cancelled.load(std::memory_order_relaxed)) {
+          publishStage(L"unc-probe", result);
+          const auto unc = probeDirectory(result.uncFallback, true);
+          result.uncAttrError = unc.attrError;
+          result.uncIoError = unc.ioError;
+          if (unc.ok) {
+            result.available = true;
+            result.resolvedPath = result.uncFallback;
+            result.usedUncFallback = true;
+          }
+        }
+      } else if (!result.available && isUnc && !state->cancelled.load(std::memory_order_relaxed)) {
+        const auto share = uncShareRoot(path);
+        if (!share.empty()) {
+          result.remoteRoot = share;
+          publishStage(L"unc-reconnect", result);
+          result.shareConnectError = reconnectShareRoot(share);
+          if (result.shareConnectError == NO_ERROR ||
+              result.shareConnectError == ERROR_ALREADY_ASSIGNED ||
+              result.shareConnectError == ERROR_SESSION_CREDENTIAL_CONFLICT) {
+            result.restoredConnection = true;
+          }
+          if (!state->cancelled.load(std::memory_order_relaxed)) {
+            publishStage(L"unc-retry", result);
+            const auto retried = probeDirectory(path, true);
+            result.retryAttrError = retried.attrError;
+            result.retryIoError = retried.ioError;
+            if (retried.ok) {
+              result.available = true;
+              result.resolvedPath = path;
+            }
+          }
         }
       }
-    } catch (...) {}
+      result.stage = result.available ? L"done" : L"failed";
+    } catch (...) {
+      result.stage = L"exception";
+    }
     {
       std::lock_guard lock(state->mutex);
       state->result = std::move(result);
@@ -296,10 +524,125 @@ PreparedDirectory prepareDirectory(const std::wstring &path) {
     state->ready.notify_all();
   }).detach();
   std::unique_lock lock(state->mutex);
-  const auto timeout = std::chrono::milliseconds(likelyNetwork ? 5000 : 3000);
-  if (state->ready.wait_for(lock, timeout, [&] { return state->done; }))
-    return state->result;
-  return {};
+  for (;;) {
+    if (state->done) {
+      auto out = state->result;
+      out.elapsedMs = static_cast<DWORD>(GetTickCount64() - started);
+      out.timeoutMs = timeoutMs;
+      return out;
+    }
+    if (shouldContinue && !shouldContinue()) {
+      state->cancelled.store(true, std::memory_order_relaxed);
+      auto out = state->result;
+      out.available = false;
+      out.cancelled = true;
+      out.elapsedMs = static_cast<DWORD>(GetTickCount64() - started);
+      out.timeoutMs = timeoutMs;
+      return out;
+    }
+    const ULONGLONG elapsed = GetTickCount64() - started;
+    if (elapsed >= timeoutMs) {
+      state->cancelled.store(true, std::memory_order_relaxed);
+      auto out = state->result;
+      out.available = false;
+      out.timedOut = true;
+      out.elapsedMs = static_cast<DWORD>(elapsed);
+      out.timeoutMs = timeoutMs;
+      return out;
+    }
+    const DWORD remaining = static_cast<DWORD>(timeoutMs - elapsed);
+    const DWORD slice = remaining < 100u ? remaining : 100u;
+    state->ready.wait_for(lock, std::chrono::milliseconds(slice), [&] { return state->done; });
+  }
+}
+bool processIsElevated() noexcept {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+  TOKEN_ELEVATION elevation{};
+  DWORD bytes = 0;
+  const BOOL ok = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes);
+  CloseHandle(token);
+  return ok && elevation.TokenIsElevated != 0;
+}
+std::wstring describeTarget(HWND target, bool desktop) {
+  std::wstring kind = desktop ? L"桌面" : isExplorer(target) ? L"资源管理器" : legacy::isDialog(target) ? L"传统对话框" : L"对话框";
+  DWORD pid = 0;
+  if (target) GetWindowThreadProcessId(target, &pid);
+  std::wstring proc;
+  if (pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (process) {
+      wchar_t image[MAX_PATH]{};
+      DWORD len = ARRAYSIZE(image);
+      if (QueryFullProcessImageNameW(process, 0, image, &len) && len) {
+        proc = std::filesystem::path(image).filename().native();
+      }
+      CloseHandle(process);
+    }
+  }
+  if (!proc.empty()) kind += L"(" + proc + L")";
+  if (processIsElevated()) kind += L"[提权]";
+  return kind;
+}
+std::wstring formatHex(HRESULT hr) {
+  wchar_t text[20]{};
+  swprintf_s(text, L"0x%08lX", static_cast<unsigned long>(hr));
+  return text;
+}
+const wchar_t *navigateResultName(dialog::NavigateResult result) noexcept {
+  switch (result) {
+    case dialog::NavigateResult::Success: return L"Success";
+    case dialog::NavigateResult::TargetChanged: return L"TargetChanged";
+    case dialog::NavigateResult::ActivationFailed: return L"ActivationFailed";
+    case dialog::NavigateResult::ModifierPressed: return L"ModifierPressed";
+    case dialog::NavigateResult::InputBlocked: return L"InputBlocked";
+    case dialog::NavigateResult::AddressUnavailable: return L"AddressUnavailable";
+    case dialog::NavigateResult::AddressWriteFailed: return L"AddressWriteFailed";
+    case dialog::NavigateResult::AddressSubmitFailed: return L"AddressSubmitFailed";
+  }
+  return L"Unknown";
+}
+void logPrepareFailure(const std::wstring &targetDesc, const std::wstring &path, const PreparedDirectory &p) {
+  std::wstring msg = L"快速文件夹定位失败：阶段=目录探测";
+  msg += L"，目标=" + targetDesc;
+  msg += L"，路径=" + path;
+  msg += L"，原因=" + std::wstring(p.timedOut ? L"响应超时" : p.initialNotDirectory ? L"非目录" : L"不可访问");
+  msg += L"，停留在=" + (p.stage.empty() ? std::wstring(L"?") : p.stage);
+  msg += L"，耗时=" + std::to_wstring(p.elapsedMs) + L"/" + std::to_wstring(p.timeoutMs) + L"ms";
+  msg += L"，网络=" + std::wstring(p.isNetwork ? L"1" : L"0");
+  msg += L"，驱动器类型=" + std::to_wstring(p.driveType);
+  if (p.isNetwork) {
+    msg += L"，映射断开=" + std::wstring(p.mappedDisconnected ? L"1" : L"0");
+    msg += L"，会话已映射=" + std::wstring(p.mappedInSession ? L"1" : L"0");
+    if (!p.remoteRoot.empty()) msg += L"，远程=" + p.remoteRoot;
+    msg += L"，WNet查询=" + std::to_wstring(p.wnetError);
+  }
+  msg += L"，首次属性=" + std::to_wstring(p.initialAttrError);
+  msg += L"，首次IO=" + std::to_wstring(p.initialIoError);
+  if (p.isNetwork) {
+    msg += L"，恢复=" + std::to_wstring(p.restoreError);
+    if (p.addLocalError) msg += L"，盘符重连=" + std::to_wstring(p.addLocalError);
+    msg += L"，共享重连=" + std::to_wstring(p.shareConnectError);
+    msg += L"，重试属性=" + std::to_wstring(p.retryAttrError);
+    msg += L"，重试IO=" + std::to_wstring(p.retryIoError);
+    if (!p.uncFallback.empty()) {
+      msg += L"，UNC属性=" + std::to_wstring(p.uncAttrError);
+      msg += L"，UNC IO=" + std::to_wstring(p.uncIoError);
+    }
+  }
+  guard::log(msg);
+}
+void logPrepareRecovery(const std::wstring &targetDesc, const std::wstring &path, const PreparedDirectory &p) {
+  std::wstring msg = L"快速文件夹目录已恢复：目标=" + targetDesc;
+  msg += L"，路径=" + path;
+  if (!same(path, p.resolvedPath)) msg += L"，实际=" + p.resolvedPath;
+  msg += L"，耗时=" + std::to_wstring(p.elapsedMs) + L"ms";
+  msg += L"，恢复连接=" + std::wstring(p.restoredConnection ? L"1" : L"0");
+  msg += L"，UNC回退=" + std::wstring(p.usedUncFallback ? L"1" : L"0");
+  if (p.initialAttrError || p.initialIoError) {
+    msg += L"，首次属性=" + std::to_wstring(p.initialAttrError) + L"，首次IO=" + std::to_wstring(p.initialIoError);
+  }
+  guard::log(msg);
 }
 HRESULT parseFolderIdList(const std::wstring &path, PIDLIST_ABSOLUTE *out) {
   if (!out) return E_POINTER;
@@ -514,7 +857,9 @@ int menu(HINSTANCE instance, HWND target, HWND view, POINT point) {
       std::to_wstring(reinterpret_cast<UINT_PTR>(target));
   detail::MenuRequest request(requestName.c_str());
   bool started = false;
+  bool errorLogged = false;
   int result = 0;
+  const std::wstring targetDesc = describeTarget(target, desktop);
   auto validTarget = [&] {
     DWORD currentPid = 0;
     return IsWindow(target) && GetWindowThreadProcessId(target, &currentPid) && currentPid == targetPid;
@@ -600,24 +945,49 @@ int menu(HINSTANCE instance, HWND target, HWND view, POINT point) {
         if (answer == IDYES) clearHistory();
         repeat = true;
       } else if (command.kind == Kind::Open || command.kind == Kind::NewWindow) {
-        const auto prepared = prepareDirectory(command.path);
-        if (!currentRequest()) break;
-        if (!prepared.available) throw fn::Error{lang::text(L"该文件夹不存在、无权访问或响应超时。置顶记录已保留。")};
-        std::wstring targetPath = prepared.resolvedPath;
-        PIDLIST_ABSOLUTE parsed = nullptr;
-        HRESULT parsedResult = parseFolderIdList(targetPath, &parsed);
-        if ((FAILED(parsedResult) || !parsed) && !prepared.uncFallback.empty() && !same(targetPath, prepared.uncFallback)) {
-          if (parsed) { CoTaskMemFree(parsed); parsed = nullptr; }
-          parsedResult = parseFolderIdList(prepared.uncFallback, &parsed);
-          if (SUCCEEDED(parsedResult) && parsed) targetPath = prepared.uncFallback;
+        const auto prepared = prepareDirectory(command.path, currentRequest);
+        if (prepared.cancelled || !currentRequest()) break;
+        if (!prepared.available) {
+          logPrepareFailure(targetDesc, command.path, prepared);
+          errorLogged = true;
+          throw fn::Error{lang::text(L"该文件夹不存在、无权访问或响应超时。置顶记录已保留。")};
         }
+        if (prepared.restoredConnection || prepared.usedUncFallback || prepared.elapsedMs >= 1500) {
+          logPrepareRecovery(targetDesc, command.path, prepared);
+        }
+        std::wstring targetPath = prepared.resolvedPath;
+        const bool isDialogNavigate =
+            mode == MenuMode::Navigate && !desktop && command.kind != Kind::NewWindow && !isExplorer(target);
         struct ParsedId {
-          PIDLIST_ABSOLUTE value;
-          ~ParsedId() { CoTaskMemFree(value); }
+          PIDLIST_ABSOLUTE value = nullptr;
+          ~ParsedId() { if (value) CoTaskMemFree(value); }
           PIDLIST_ABSOLUTE get() const noexcept { return value; }
-        } id{parsed};
-        if (!currentRequest()) break;
-        if (FAILED(parsedResult) || !id.get()) throw fn::Error{lang::text(L"无法打开这个文件夹。")};
+        } id;
+        if (!isDialogNavigate) {
+          PIDLIST_ABSOLUTE parsed = nullptr;
+          HRESULT parsedResult = parseFolderIdList(targetPath, &parsed);
+          HRESULT fallbackResult = S_OK;
+          bool triedFallback = false;
+          if ((FAILED(parsedResult) || !parsed) && !prepared.uncFallback.empty() && !same(targetPath, prepared.uncFallback)) {
+            if (parsed) { CoTaskMemFree(parsed); parsed = nullptr; }
+            triedFallback = true;
+            fallbackResult = parseFolderIdList(prepared.uncFallback, &parsed);
+            if (SUCCEEDED(fallbackResult) && parsed) {
+              parsedResult = fallbackResult;
+              targetPath = prepared.uncFallback;
+            }
+          }
+          id.value = parsed;
+          if (!currentRequest()) break;
+          if (FAILED(parsedResult) || !id.get()) {
+            std::wstring msg = L"快速文件夹定位失败：阶段=解析PIDL，目标=" + targetDesc +
+                               L"，路径=" + targetPath + L"，hr=" + formatHex(parsedResult);
+            if (triedFallback) msg += L"，UNC回退hr=" + formatHex(fallbackResult);
+            guard::log(msg);
+            errorLogged = true;
+            throw fn::Error{lang::text(L"无法打开这个文件夹。")};
+          }
+        }
         if (mode != MenuMode::Navigate) {
           if (!selection || !browserFor(target, view) || !transfer::supports(selection.Get(), mode)) break;
           ComPtr<IShellItem> destination;
@@ -637,27 +1007,79 @@ int menu(HINSTANCE instance, HWND target, HWND view, POINT point) {
           execute.lpIDList = id.get();
           execute.nShow = SW_SHOWNORMAL;
           ok = ShellExecuteExW(&execute) != FALSE;
+          if (!ok && currentRequest()) {
+            guard::log(L"快速文件夹定位失败：阶段=新窗口打开，目标=" + targetDesc +
+                       L"，路径=" + targetPath + L"，err=" + std::to_wstring(GetLastError()));
+            errorLogged = true;
+          }
         } else if (isExplorer(target)) {
           auto browser = browserFor(target, view);
           if (!currentRequest()) break;
           if (browser) {
             SetForegroundWindow(target);
             if (!currentRequest()) break;
-            ok = SUCCEEDED(browser->BrowseObject(id.get(), SBSP_ABSOLUTE | SBSP_SAMEBROWSER));
+            HRESULT browseHr = browser->BrowseObject(id.get(), SBSP_ABSOLUTE | SBSP_SAMEBROWSER);
+            ok = SUCCEEDED(browseHr);
+            HRESULT fallbackBrowseHr = S_OK;
+            bool triedFallback = false;
             if (!ok && !prepared.uncFallback.empty() && !same(targetPath, prepared.uncFallback)) {
               PIDLIST_ABSOLUTE fallbackParsed = nullptr;
               if (SUCCEEDED(parseFolderIdList(prepared.uncFallback, &fallbackParsed)) && fallbackParsed) {
                 ParsedId fallbackId{fallbackParsed};
-                if (currentRequest())
-                  ok = SUCCEEDED(browser->BrowseObject(fallbackId.get(), SBSP_ABSOLUTE | SBSP_SAMEBROWSER));
+                if (currentRequest()) {
+                  triedFallback = true;
+                  fallbackBrowseHr = browser->BrowseObject(fallbackId.get(), SBSP_ABSOLUTE | SBSP_SAMEBROWSER);
+                  ok = SUCCEEDED(fallbackBrowseHr);
+                }
               }
             }
+            if (!ok && currentRequest()) {
+              std::wstring msg = L"快速文件夹定位失败：阶段=资源管理器BrowseObject，目标=" + targetDesc +
+                                 L"，路径=" + targetPath + L"，hr=" + formatHex(browseHr);
+              if (triedFallback) msg += L"，UNC回退hr=" + formatHex(fallbackBrowseHr);
+              guard::log(msg);
+              errorLogged = true;
+            }
+          } else if (currentRequest()) {
+            guard::log(L"快速文件夹定位失败：阶段=查找资源管理器视图，目标=" + targetDesc + L"，路径=" + targetPath);
+            errorLogged = true;
           }
-        } else if (legacy::isDialog(target)) ok = legacy::navigate(target, targetPath, request);
-        else {
-          const auto navigated = dialog::navigate(target, targetPath, request);
+        } else if (legacy::isDialog(target)) {
+          ok = legacy::navigate(target, targetPath, request);
+          if (!ok && currentRequest() && !prepared.uncFallback.empty() && !same(targetPath, prepared.uncFallback)) {
+            ok = legacy::navigate(target, prepared.uncFallback, request);
+          }
+          if (!ok && currentRequest()) {
+            guard::log(L"快速文件夹定位失败：阶段=传统对话框导航，目标=" + targetDesc + L"，路径=" + targetPath);
+            errorLogged = true;
+          }
+        } else {
+          auto navigated = dialog::navigate(target, targetPath, request);
           if (!currentRequest()) break;
-          if (navigated != dialog::NavigateResult::Success) throw fn::Error{dialog::failureMessage(navigated)};
+          const bool canTryUncDialog =
+              navigated != dialog::NavigateResult::Success &&
+              navigated != dialog::NavigateResult::TargetChanged &&
+              navigated != dialog::NavigateResult::ActivationFailed &&
+              navigated != dialog::NavigateResult::ModifierPressed &&
+              !prepared.uncFallback.empty() && !same(targetPath, prepared.uncFallback);
+          if (canTryUncDialog) {
+            guard::log(L"快速文件夹对话框导航重试UNC：目标=" + targetDesc +
+                       L"，路径=" + targetPath + L"，回退=" + prepared.uncFallback +
+                       L"，首次结果=" + navigateResultName(navigated) +
+                       L"，进程内hr=" + formatHex(dialog::lastInProcessHResult()));
+            navigated = dialog::navigate(target, prepared.uncFallback, request);
+            if (!currentRequest()) break;
+            if (navigated == dialog::NavigateResult::Success) targetPath = prepared.uncFallback;
+          }
+          if (navigated != dialog::NavigateResult::Success) {
+            guard::log(L"快速文件夹定位失败：阶段=对话框导航，目标=" + targetDesc +
+                       L"，路径=" + targetPath + L"，结果=" + navigateResultName(navigated) +
+                       L"，进程内方法=" + std::to_wstring(dialog::lastInProcessMethod()) +
+                       L"，钩子已接管=" + std::wstring(dialog::lastInProcessPickedUp() ? L"1" : L"0") +
+                       L"，进程内hr=" + formatHex(dialog::lastInProcessHResult()));
+            errorLogged = true;
+            throw fn::Error{dialog::failureMessage(navigated)};
+          }
           ok = true;
         }
         if (!currentRequest()) break;
@@ -666,6 +1088,9 @@ int menu(HINSTANCE instance, HWND target, HWND view, POINT point) {
       }
     }
   } catch (const fn::Error &error) {
+    if (!errorLogged) {
+      guard::log(L"快速文件夹操作失败：目标=" + targetDesc + L"，错误=" + error.message);
+    }
     // A late failure from an obsolete request must not steal focus back.
     if ((!started || request.current()) && navigation::quickEnabled() && validTarget())
       ui::message(nullptr, error.message.c_str(), lang::text(L"快速文件夹"), MB_OK | MB_ICONINFORMATION);
