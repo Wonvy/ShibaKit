@@ -413,6 +413,26 @@ bool Desktop::mergePanels(size_t source, size_t target) {
   panels.erase(panels.begin() + source);
   for (size_t i = source; i < panels.size(); ++i) panels[i]->index = i;
   auto &destination = *panels[target - (source < target ? 1 : 0)];
+  for (auto &act : storageActivities) {
+    if (act.panelWindow == owner) {
+      act.panelWindow = destination.window;
+      act.tab += firstNewTab;
+      act.fallbackGroupIndex = destination.index;
+      act.fallbackGroupName = groups[destination.index].name;
+    } else if (act.fallbackGroupIndex != SIZE_MAX && act.fallbackGroupIndex > source) {
+      --act.fallbackGroupIndex;
+    }
+  }
+  if (lastStorageTarget) {
+    if (lastStorageTarget->panelWindow == owner) {
+      lastStorageTarget->panelWindow = destination.window;
+      lastStorageTarget->tab += firstNewTab;
+      lastStorageTarget->fallbackGroupIndex = destination.index;
+      lastStorageTarget->fallbackGroupName = groups[destination.index].name;
+    } else if (lastStorageTarget->fallbackGroupIndex != SIZE_MAX && lastStorageTarget->fallbackGroupIndex > source) {
+      --lastStorageTarget->fallbackGroupIndex;
+    }
+  }
   destination.showTab(firstNewTab);
   updateShadows();
   lower();
@@ -528,6 +548,7 @@ bool Desktop::ensureHost() {
       [](const auto &panel) { return panel->movingOrSizing && IsWindow(panel->window); })) return false;
   rebuilding = true;
   struct Reset { bool &value; ~Reset() { value = false; } } reset{rebuilding};
+  const bool hostChanged = host != next;
   panels.clear();
   host = next;
   if (!host) return false;
@@ -537,6 +558,7 @@ bool Desktop::ensureHost() {
   rebuilding = false;
   updateShadows();
   lower();
+  if (hostChanged) refreshDesktopWorkArea(host);
   return true;
 }
 
@@ -672,6 +694,7 @@ void Desktop::renameItem(Panel &panel, std::wstring oldPath, std::wstring origin
     explicit EditScope(bool &flag) : active(flag) { active = true; }
     ~EditScope() { active = false; }
   } scope(editing);
+  InternalStorageScope storageGuard(internalStorageOps);
 
   PIDLIST_ABSOLUTE parsed = nullptr;
   if (FAILED(SHParseDisplayName(oldPath.c_str(), nullptr, &parsed, 0, nullptr)) || !parsed) return;
@@ -844,6 +867,7 @@ void Desktop::action(Panel *panel, Command command, size_t tabIndex) {
       for (auto &e : panel->activeTransfers) {
         if (e.tab > tabIndex) --e.tab;
       }
+      adjustStorageTargetForRemovedTab(owner, tabIndex);
       panel->syncSurfaceTransfers();
       if (panel->activeTab == tabIndex) {
         panel->activeTab = std::min(tabIndex, groups[index].tabs.size());
@@ -934,8 +958,13 @@ void Desktop::action(Panel *panel, Command command, size_t tabIndex) {
     std::wstring folder = panel->activeFolder();
     if (folder.empty()) {
       const auto storage = boxStorageFolder(roots);
-      if (!storage.empty() && PathIsDirectoryW(storage.c_str())) folder = storage;
-      else if (!roots.empty()) folder = roots.front();
+      if (!storage.empty() && PathIsDirectoryW(storage.c_str())) {
+        folder = storage;
+        lastStorageTarget = LastStorageTarget{owner, panel->activeTab, index, groups[index].name};
+        ensureStorageWatch();
+      } else if (!roots.empty()) {
+        folder = roots.front();
+      }
     }
     if (!folder.empty()) ShellExecuteW(owner, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return;
@@ -1039,6 +1068,14 @@ void Desktop::action(Panel *panel, Command command, size_t tabIndex) {
           exec.nShow = SW_SHOWNORMAL;
           ShellExecuteExW(&exec);
           CoTaskMemFree(id);
+          if (!panel->folderView() && !boxStoredItem(roots, path).empty()) {
+            size_t anchorSlot = SIZE_MAX;
+            const auto &tabItems = manualItems(groups[index], panel->activeTab);
+            const auto found = std::find_if(tabItems.begin(), tabItems.end(),
+                                            [&](const std::wstring &entry) { return samePath(entry, path); });
+            if (found != tabItems.end()) anchorSlot = static_cast<size_t>(found - tabItems.begin());
+            recordStorageActivity(*panel, {path}, anchorSlot, boxStorageFolder(roots), true);
+          }
         }
       }
     }
@@ -1103,6 +1140,7 @@ void Desktop::action(Panel *panel, Command command, size_t tabIndex) {
         for (auto &e : panel->activeTransfers) {
           if (e.tab > target) --e.tab;
         }
+        adjustStorageTargetForRemovedTab(owner, target);
         panel->syncSurfaceTransfers();
         if (panel->activeTab == target) {
           panel->activeTab = std::min(target, groups[index].tabs.size());
@@ -1125,6 +1163,7 @@ void Desktop::action(Panel *panel, Command command, size_t tabIndex) {
     auto changed = groups;
     changed.erase(changed.begin() + index);
     if (releaseItems(std::move(changed), paths, owner)) {
+      dropStorageTargetForDeletedGroup(owner, index);
       panels.erase(panels.begin() + index);
       for (size_t i = index; i < panels.size(); ++i) panels[i]->index = i;
       updateShadows();
@@ -1137,8 +1176,16 @@ void Desktop::action(Panel *panel, Command command, size_t tabIndex) {
       if (isTransferToken(item)) return;
       const auto path = panel->folderView() ? item : boxItem(item);
       if (path.empty() ||
-          reinterpret_cast<INT_PTR>(ShellExecuteW(owner, nullptr, path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+          reinterpret_cast<INT_PTR>(ShellExecuteW(owner, nullptr, path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
         report(owner, lang::text(L"无法打开此桌面项目。"));
+      } else if (!panel->folderView() && !boxStoredItem(roots, path).empty()) {
+        size_t anchorSlot = SIZE_MAX;
+        const auto &tabItems = manualItems(groups[index], panel->activeTab);
+        const auto found = std::find_if(tabItems.begin(), tabItems.end(),
+                                        [&](const std::wstring &entry) { return samePath(entry, path); });
+        if (found != tabItems.end()) anchorSlot = static_cast<size_t>(found - tabItems.begin());
+        recordStorageActivity(*panel, {path}, anchorSlot, boxStorageFolder(roots), true);
+      }
     }
     return;
   case RemoveItem:

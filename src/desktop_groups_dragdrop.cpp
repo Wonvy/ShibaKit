@@ -1307,6 +1307,7 @@ void Desktop::moveInto(std::span<const std::wstring> paths, const std::wstring &
 
 bool Desktop::releaseItems(std::vector<Group> changed, std::span<const std::wstring> paths, HWND owner,
                            bool refreshContents) {
+  InternalStorageScope storageGuard(internalStorageOps);
   BoxFileMoves moves(roots, owner, paths.size());
   for (const auto &path : paths) {
     if (!boxStoredItem(roots, path).empty() && moves.transfer(path, false).empty()) {
@@ -1595,6 +1596,7 @@ void Desktop::handleCompletedTransfers() {
     explicit EditingScope(bool &value) : flag(value), previous(value) { flag = true; }
     ~EditingScope() { flag = previous; }
   } editingScope(editing);
+  InternalStorageScope storageGuard(internalStorageOps);
 
   const ULONGLONG now = GetTickCount64();
   for (auto &done : doneList) {
@@ -1679,6 +1681,7 @@ void Desktop::handleCompletedTransfers() {
         for (size_t pi = 0; pi < panels.size(); ++pi) panels[pi]->refresh(groups[pi]);
         continue;
       }
+      ensureStorageWatch();
     }
 
     // Re-lookup panel and entry after commit(), because a modal failure box pumps

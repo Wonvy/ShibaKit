@@ -19,4 +19,7 @@ bool insideDesktopWindow(HWND window, HWND child);
 void focusDesktopWindow(HWND window, HWND control);
 // Children supplied front to back; changes only the desktop's sibling order.
 bool lowerDesktopWindows(HWND host, std::span<const HWND> windows);
+// Ask Explorer to recompute desktop icon work areas once panels are attached
+// without any foreign SysListView32 descendants under SHELLDLL_DefView.
+bool refreshDesktopWorkArea(HWND host);
 }

@@ -1030,6 +1030,26 @@ void exercisePanelAndDesktopFlows(const fn::fs::path &root) {
   check(desktop.openPanel(0) && desktop.panels.size() == 1, "open hidden Panel attached to test host");
   auto &panel = *desktop.panels[0];
 
+  // 0. Panel list uses superclassed ListView so SHELLDLL_DefView never exposes a foreign SysListView32 above FolderView
+  {
+    wchar_t listCls[64]{};
+    check(panel.list && GetClassNameW(panel.list, listCls, ARRAYSIZE(listCls)) &&
+              wcscmp(listCls, panelListClass) == 0 && wcscmp(listCls, WC_LISTVIEWW) != 0,
+          "Panel list uses private superclassed ListView class instead of SysListView32");
+    bool hasNativeSysListView = false;
+    EnumChildWindows(panel.window, [](HWND child, LPARAM data) -> BOOL {
+      wchar_t cls[64]{};
+      if (GetClassNameW(child, cls, ARRAYSIZE(cls)) && wcscmp(cls, WC_LISTVIEWW) == 0) {
+        *reinterpret_cast<bool *>(data) = true;
+        return FALSE;
+      }
+      return TRUE;
+    }, reinterpret_cast<LPARAM>(&hasNativeSysListView));
+    check(!hasNativeSysListView, "Panel window tree contains no SysListView32 descendant");
+    check(ListView_SetView(panel.list, LV_VIEW_DETAILS) == 1 && ListView_SetView(panel.list, LV_VIEW_ICON) == 1,
+          "superclassed Panel list handles native LVM_SETVIEW messages");
+  }
+
   // 1. Power-saving headerTimer auto-stop when idle and immediate wake on mouse activity
   desktop.ensureHeaderTimer();
   check(desktop.headerTimerRunning, "ensureHeaderTimer starts the 70ms header polling timer");
@@ -1066,8 +1086,8 @@ void exercisePanelAndDesktopFlows(const fn::fs::path &root) {
   desktop.tickTransfers();
   check(panel.activeTransfers.empty() && !desktop.transferTimerRunning &&
         !panel.orderedItems.empty() && !isTransferToken(panel.orderedItems[0]) &&
-        fn::fs::exists(panel.orderedItems[0]),
-        "completed transfer replaces placeholder with stored .desktop path and stops transferTimer");
+        fn::fs::exists(panel.orderedItems[0]) && ListView_GetItemCount(panel.list) == 1,
+        "completed transfer replaces placeholder with stored .desktop path and populates superclassed ListView");
 
   // 3. Multi-tab targeted tab removal updates tabs, activeTab, and activeTransfers tab indices
   panel.showTab(2);
@@ -1113,6 +1133,294 @@ void exercisePanelAndDesktopFlows(const fn::fs::path &root) {
         "assigning a path already moved out of .desktop does not post a false error dialog");
 }
 
+void exerciseBoxArchiveExtractionFlows(const fn::fs::path &root) {
+  using namespace desktop_groups;
+  using namespace desktop_groups::detail;
+
+  // 1. Helper predicates: transient filtering, archive extension detection, and source stem affinity
+  check(isTransientBoxStorageItem(L"C:\\Desktop\\.desktop\\desktop.ini", FILE_ATTRIBUTE_NORMAL),
+        "skip desktop.ini in box storage");
+  check(isTransientBoxStorageItem(L"C:\\Desktop\\.desktop\\~$Report.docx", FILE_ATTRIBUTE_NORMAL),
+        "skip Office lock files in box storage");
+  check(isTransientBoxStorageItem(L"C:\\Desktop\\.desktop\\extract.tmp", FILE_ATTRIBUTE_NORMAL),
+        "skip temporary files in box storage");
+  check(isTransientBoxStorageItem(L"C:\\Desktop\\.desktop\\staging", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN),
+        "skip hidden staging directories in box storage");
+  check(!isTransientBoxStorageItem(L"C:\\Desktop\\.desktop\\MyFolder", FILE_ATTRIBUTE_DIRECTORY),
+        "accept normal extracted directories in box storage");
+  check(!isTransientBoxStorageItem(L"C:\\Desktop\\.desktop\\readme.txt", FILE_ATTRIBUTE_ARCHIVE),
+        "accept normal extracted files in box storage");
+
+  check(isArchivePath(L"C:\\Desktop\\.desktop\\demo.zip") &&
+        isArchivePath(L"C:\\Desktop\\.desktop\\backup.TAR.GZ") &&
+        isArchivePath(L"C:\\Desktop\\.desktop\\parts.7z.001") &&
+        !isArchivePath(L"C:\\Desktop\\.desktop\\notes.txt"),
+        "detect archive file extensions accurately");
+
+  check(matchesSourceAffinity(L"demo", L"C:\\Desktop\\.desktop\\demo.zip") &&
+        matchesSourceAffinity(L"DEMO (2)", L"C:\\Desktop\\.desktop\\demo.zip") &&
+        matchesSourceAffinity(L"demo_1", L"C:\\Desktop\\.desktop\\demo.zip") &&
+        matchesSourceAffinity(L"demo-2", L"C:\\Desktop\\.desktop\\demo.zip") &&
+        matchesSourceAffinity(L"demo.pdf", L"C:\\Desktop\\.desktop\\demo.zip") &&
+        matchesSourceAffinity(L"project", L"C:\\Desktop\\.desktop\\project.tar.gz") &&
+        matchesSourceAffinity(L"project.tar", L"C:\\Desktop\\.desktop\\project.tar.gz") &&
+        matchesSourceAffinity(L"pack", L"C:\\Desktop\\.desktop\\pack.part01.rar") &&
+        matchesSourceAffinity(L"archive", L"C:\\Desktop\\.desktop\\archive.7z.001"),
+        "match extracted folder/file names to archive stems including compound and split archives");
+  check(!matchesSourceAffinity(L"demo2", L"C:\\Desktop\\.desktop\\demo.zip") &&
+        !matchesSourceAffinity(L"demolition", L"C:\\Desktop\\.desktop\\demo.zip") &&
+        !matchesSourceAffinity(L"demo_notes.txt", L"C:\\Desktop\\.desktop\\demo.zip") &&
+        !matchesSourceAffinity(L"unrelated.pdf", L"C:\\Desktop\\.desktop\\demo.zip"),
+        "avoid false stem affinity matches");
+
+  // 2. End-to-end Desktop & Panel extraction adoption flows
+  const HRESULT ole = OleInitialize(nullptr);
+  struct OleScope {
+    HRESULT hr;
+    ~OleScope() { if (SUCCEEDED(hr)) OleUninitialize(); }
+  } oleScope{ole};
+
+  INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
+  InitCommonControlsEx(&controls);
+
+  const HINSTANCE instance = GetModuleHandleW(nullptr);
+  WNDCLASSW panelCls{};
+  if (!GetClassInfoW(instance, panelClass, &panelCls)) {
+    panelCls.lpfnWndProc = Panel::proc;
+    panelCls.hInstance = instance;
+    panelCls.lpszClassName = panelClass;
+    panelCls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    panelCls.style = CS_DBLCLKS;
+    check(RegisterClassW(&panelCls) != 0, "register Panel class for extraction tests");
+  }
+  WNDCLASSW receiverCls{};
+  if (!GetClassInfoW(instance, receiverClass, &receiverCls)) {
+    receiverCls.lpfnWndProc = Desktop::proc;
+    receiverCls.hInstance = instance;
+    receiverCls.lpszClassName = receiverClass;
+    receiverCls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    check(RegisterClassW(&receiverCls) != 0, "register Desktop receiver class for extraction tests");
+  }
+
+  const auto personal = root / L"PersonalDesktop";
+  const auto mappedDir = root / L"MappedFolder";
+  const auto storageDir = personal / L".desktop";
+  const auto layoutFile = root / L"extract-layout.json";
+  fn::fs::create_directories(storageDir);
+  fn::fs::create_directories(mappedDir);
+
+  const auto firstFile = storageDir / L"first.txt";
+  const auto bundleZip = storageDir / L"bundle.zip";
+  const auto lastFile = storageDir / L"last.txt";
+  const auto alphaZip = storageDir / L"alpha.zip";
+  const auto betaZip = storageDir / L"beta.zip";
+  const auto legacyZip = personal / L"legacy.zip";
+  const auto existingDesktopFile = personal / L"existing.txt";
+  for (const auto &p : {firstFile, bundleZip, lastFile, alphaZip, betaZip, legacyZip, existingDesktopFile}) {
+    std::ofstream(p) << "payload";
+  }
+
+  Group boxA;
+  boxA.name = L"盒子A";
+  boxA.bounds = {-31800, -31800, -31440, -31540};
+  boxA.paths = {alphaZip.native(), legacyZip.native()};
+  boxA.tabs.push_back(Tab{L"压缩包", {}, {firstFile.native(), bundleZip.native(), lastFile.native()}});
+  boxA.tabs.push_back(Tab{L"映射目录", mappedDir.native(), {}});
+
+  Group boxB;
+  boxB.name = L"盒子B";
+  boxB.bounds = {-31400, -31800, -31040, -31540};
+  boxB.paths = {betaZip.native()};
+
+  save({boxA, boxB}, layoutFile);
+
+  HWND host = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
+                              -32000, -32000, 1200, 800, nullptr, nullptr, instance, nullptr);
+  check(host != nullptr, "create hidden host for extraction flow tests");
+  struct HostScope {
+    HWND handle;
+    ~HostScope() { if (handle && IsWindow(handle)) DestroyWindow(handle); }
+  } hostScope{host};
+
+  Desktop desktop(instance, layoutFile, std::vector<std::wstring>{personal.native()});
+#ifdef SHIBAKIT_WINUI
+  desktop.useWinui = false;
+#endif
+  desktop.host = host;
+  check(CreateWindowExW(WS_EX_TOOLWINDOW, receiverClass, L"", WS_POPUP, 0, 0, 0, 0,
+                        nullptr, nullptr, instance, &desktop) != nullptr && desktop.window != nullptr,
+        "create Desktop receiver window for extraction tests");
+  struct DesktopScope {
+    Desktop &d;
+    ~DesktopScope() {
+      d.quitting = true;
+      d.closeStorageWatch();
+      d.panels.clear();
+      if (d.window && IsWindow(d.window)) DestroyWindow(d.window);
+    }
+  } desktopScope{desktop};
+
+  check(desktop.openPanel(0) && desktop.openPanel(1) && desktop.panels.size() == 2,
+        "open both desktop box panels");
+  auto &panelA = *desktop.panels[0];
+  auto &panelB = *desktop.panels[1];
+
+  // Scenario A: Extract archive inside manual box tab -> extracted folder appears immediately right after archive
+  panelA.showTab(1);
+  desktop.recordStorageActivity(panelA, {bundleZip.native()}, 1, storageDir.native(), true);
+  const auto extractedBundle = storageDir / L"bundle";
+  fn::fs::create_directories(extractedBundle);
+  std::ofstream(extractedBundle / L"inside.txt") << "hello";
+  const auto transientTemp = storageDir / L"~$extracting.tmp";
+  std::ofstream(transientTemp) << "tmp";
+  const auto hiddenStaging = storageDir / L"bz_hidden_stage";
+  fn::fs::create_directories(hiddenStaging);
+  SetFileAttributesW(hiddenStaging.c_str(), FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN);
+
+  desktop.syncBoxStorageAdditions();
+  const auto tab1Paths = [&]() -> const std::vector<std::wstring> & { return desktop.groups[0].tabs[0].paths; };
+  check(tab1Paths().size() == 4 &&
+        samePath(tab1Paths()[0], firstFile.native()) &&
+        samePath(tab1Paths()[1], bundleZip.native()) &&
+        samePath(tab1Paths()[2], extractedBundle.native()) &&
+        samePath(tab1Paths()[3], lastFile.native()),
+        "extracted folder is adopted into the exact box/tab right after the archive while ignoring temp/hidden items");
+  check(panelA.orderedItems.size() == 4 && samePath(panelA.orderedItems[2], extractedBundle.native()),
+        "panel UI list refreshes immediately to display the extracted folder");
+  const auto persisted = load(layoutFile);
+  check(persisted[0].tabs[0].paths.size() == 4 &&
+        samePath(persisted[0].tabs[0].paths[2], extractedBundle.native()),
+        "adopted extracted folder is persisted to DesktopGroups.json");
+
+  // Scenario B: Extract Here multi-batch arrival appends sequentially after previously inserted extracted items
+  const auto extraDir = storageDir / L"extra_dir";
+  const auto extraDoc = storageDir / L"extra_doc.txt";
+  fn::fs::create_directories(extraDir);
+  std::ofstream(extraDoc) << "doc";
+  desktop.syncBoxStorageAdditions();
+  check(tab1Paths().size() == 6 &&
+        samePath(tab1Paths()[3], extraDir.native()) &&
+        samePath(tab1Paths()[4], extraDoc.native()) &&
+        samePath(tab1Paths()[5], lastFile.native()),
+        "subsequent extracted files and folders stay ordered immediately after earlier extracted entries");
+
+  // Scenario C: Extract and delete archive -> archive removed and extracted folder lands in its former slot
+  const auto deleteZip = storageDir / L"selfdelete.zip";
+  std::ofstream(deleteZip) << "zip";
+  {
+    auto changed = desktop.groups;
+    check(addItem(changed, 0, deleteZip.native(), 1) && desktop.commit(std::move(changed), panelA.window, false),
+          "seed self-deleting archive in box A tab 1");
+    panelA.refresh(desktop.groups[0]);
+  }
+  const size_t deleteSlot = desktop.groups[0].tabs[0].paths.size() - 1;
+  desktop.recordStorageActivity(panelA, {deleteZip.native()}, deleteSlot, storageDir.native(), true);
+  desktop.cutPaths.push_back(deleteZip.native());
+  fn::fs::remove(deleteZip);
+  const auto deleteExtracted = storageDir / L"selfdelete";
+  fn::fs::create_directories(deleteExtracted);
+  desktop.cleanupMovedCutItems();
+  desktop.syncBoxStorageAdditions();
+  check(std::none_of(tab1Paths().begin(), tab1Paths().end(),
+                     [&](const auto &p) { return samePath(p, deleteZip.native()); }) &&
+        samePath(tab1Paths().back(), deleteExtracted.native()),
+        "extract-and-delete removes the archive and adopts the extracted folder into the same tab");
+
+  // Scenario D: Concurrent extractions in two boxes route each extracted folder to its own box via stem affinity
+  panelA.showTab(0);
+  desktop.recordStorageActivity(panelA, {alphaZip.native()}, 0, storageDir.native(), true);
+  desktop.recordStorageActivity(panelB, {betaZip.native()}, 0, storageDir.native(), true);
+  const auto alphaDir = storageDir / L"alpha";
+  const auto betaDir = storageDir / L"beta";
+  fn::fs::create_directories(alphaDir);
+  fn::fs::create_directories(betaDir);
+  desktop.syncBoxStorageAdditions();
+  check(std::any_of(desktop.groups[0].paths.begin(), desktop.groups[0].paths.end(),
+                    [&](const auto &p) { return samePath(p, alphaDir.native()); }) &&
+        std::none_of(desktop.groups[0].paths.begin(), desktop.groups[0].paths.end(),
+                     [&](const auto &p) { return samePath(p, betaDir.native()); }) &&
+        std::any_of(desktop.groups[1].paths.begin(), desktop.groups[1].paths.end(),
+                    [&](const auto &p) { return samePath(p, betaDir.native()); }) &&
+        std::none_of(desktop.groups[1].paths.begin(), desktop.groups[1].paths.end(),
+                     [&](const auto &p) { return samePath(p, alphaDir.native()); }),
+        "concurrent extractions across boxes route each extracted folder to the matching box");
+
+  // Scenario E: In-flight async transfer into .desktop is NOT stolen before transfer completion
+  ++(*desktop.inFlightTransfers);
+  const auto copyingFile = storageDir / L"copying_now.txt";
+  std::ofstream(copyingFile) << "transferring";
+  desktop.syncBoxStorageAdditions();
+  check(std::none_of(desktop.groups[0].paths.begin(), desktop.groups[0].paths.end(),
+                     [&](const auto &p) { return samePath(p, copyingFile.native()); }) &&
+        std::none_of(desktop.groups[1].paths.begin(), desktop.groups[1].paths.end(),
+                     [&](const auto &p) { return samePath(p, copyingFile.native()); }),
+        "syncBoxStorageAdditions defers while an async transfer into .desktop is in flight");
+  fn::fs::remove(copyingFile);
+  --(*desktop.inFlightTransfers);
+  desktop.syncBoxStorageAdditions();
+
+  // Scenario F: Actively written file waits until writer closes, then gets adopted immediately
+  const auto streamingFile = storageDir / L"streaming.bin";
+  HANDLE writer = CreateFileW(streamingFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  check(writer != INVALID_HANDLE_VALUE, "open actively written file handle");
+  DWORD written = 0;
+  const char chunk[] = "writing...";
+  WriteFile(writer, chunk, sizeof(chunk) - 1, &written, nullptr);
+  desktop.syncBoxStorageAdditions();
+  check(desktop.storageSyncRetryNeeded &&
+        std::none_of(desktop.groups[1].paths.begin(), desktop.groups[1].paths.end(),
+                     [&](const auto &p) { return samePath(p, streamingFile.native()); }),
+        "actively written file is deferred until write handle closes");
+  CloseHandle(writer);
+  desktop.syncBoxStorageAdditions();
+  check(std::any_of(desktop.groups[1].paths.begin(), desktop.groups[1].paths.end(),
+                    [&](const auto &p) { return samePath(p, streamingFile.native()); }),
+        "settled file is adopted on the next sync once writer closes");
+
+  // Scenario G: Legacy direct-Desktop archive adopts matching extracted folder while leaving unrelated Desktop files alone
+  std::vector<std::wstring> desktopBaseline{legacyZip.native(), existingDesktopFile.native()};
+  desktop.recordStorageActivity(panelA, {legacyZip.native()}, 1, personal.native(), false, desktopBaseline);
+  const auto legacyExtracted = personal / L"legacy";
+  const auto unrelatedDownload = personal / L"random_download.pdf";
+  fn::fs::create_directories(legacyExtracted);
+  std::ofstream(legacyExtracted / L"data.txt") << "ok";
+  std::ofstream(unrelatedDownload) << "keep on desktop";
+  desktop.syncBoxStorageAdditions();
+  const auto movedLegacy = storageDir / L"legacy";
+  check(fn::fs::exists(movedLegacy) && !fn::fs::exists(legacyExtracted) &&
+        std::any_of(desktop.groups[0].paths.begin(), desktop.groups[0].paths.end(),
+                    [&](const auto &p) { return samePath(p, movedLegacy.native()); }) &&
+        fn::fs::exists(unrelatedDownload) &&
+        std::none_of(desktop.groups[0].paths.begin(), desktop.groups[0].paths.end(),
+                     [&](const auto &p) { return samePath(p, unrelatedDownload.native()); }),
+        "legacy direct-Desktop archive adopts only its matching extracted folder without sweeping unrelated Desktop files");
+
+  // Scenario H: Mapped folder tab detects newly extracted folder via mappedWatch
+  panelA.showTab(2);
+  const auto waitMapped = [&](const fn::fs::path &expected) {
+    const auto limit = GetTickCount64() + 3000;
+    while (GetTickCount64() < limit) {
+      panelA.refresh(desktop.groups[0]);
+      if (std::any_of(panelA.orderedItems.begin(), panelA.orderedItems.end(),
+                      [&](const auto &p) { return samePath(p, expected.native()); })) {
+        return true;
+      }
+      Sleep(20);
+    }
+    return false;
+  };
+  const auto initialMappedArchive = mappedDir / L"mapped.zip";
+  std::ofstream(initialMappedArchive) << "zip";
+  check(waitMapped(initialMappedArchive), "mapped folder tab loads initial archive");
+  const auto mappedExtracted = mappedDir / L"mapped";
+  fn::fs::create_directories(mappedExtracted);
+  check(waitMapped(mappedExtracted), "mapped folder tab detects newly extracted folder promptly");
+
+  // Clean up test hidden directory so TemporaryFiles destructor removes everything cleanly
+  SetFileAttributesW(hiddenStaging.c_str(), FILE_ATTRIBUTE_DIRECTORY);
+}
+
 void exerciseBoxSurfacePalette() {
   using namespace desktop_groups;
   const ui::Palette lightBase{RGB(240, 240, 240), RGB(255, 255, 255), RGB(255, 255, 255), RGB(229, 229, 229),
@@ -1148,6 +1456,7 @@ int main() {
     exerciseNewBoxEnhancements(files.root / L"enhancements-test");
     exerciseTransferProgress(files.root / L"transfer-test");
     exercisePanelAndDesktopFlows(files.root / L"panel-flow-test");
+    exerciseBoxArchiveExtractionFlows(files.root / L"archive-extract-test");
     exerciseBoxSurfacePalette();
     exerciseShadow();
     exerciseThumbnailMask();

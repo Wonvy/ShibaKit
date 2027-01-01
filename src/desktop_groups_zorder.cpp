@@ -81,4 +81,15 @@ bool lowerDesktopWindows(HWND host, std::span<const HWND> windows) {
   }
   return success;
 }
+bool refreshDesktopWorkArea(HWND host) {
+  const auto shell = GetShellWindow();
+  if (!shell || !IsWindow(host)) return false;
+  DWORD shellProcess = 0, hostProcess = 0;
+  GetWindowThreadProcessId(shell, &shellProcess);
+  GetWindowThreadProcessId(host, &hostProcess);
+  if (!shellProcess || hostProcess != shellProcess) return false;
+  wchar_t name[64]{};
+  if (!GetClassNameW(host, name, ARRAYSIZE(name)) || wcscmp(name, L"SHELLDLL_DefView") != 0) return false;
+  return SendNotifyMessageW(shell, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0) != FALSE;
+}
 }

@@ -42,16 +42,18 @@ void Panel::refresh(const Group &group) {
     if (mappedResult.valid() && mappedResult.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
       try { mappedItems = mappedResult.get(); } catch (...) {}
     }
-    bool shouldScan = mappedLastScan == 0;
-    if (!shouldScan && mappedWatch != INVALID_HANDLE_VALUE) {
-      if (WaitForSingleObject(mappedWatch, 0) == WAIT_OBJECT_0) {
+    if (!mappedResult.valid()) {
+      bool shouldScan = mappedLastScan == 0;
+      if (!shouldScan && mappedWatch != INVALID_HANDLE_VALUE) {
+        if (WaitForSingleObject(mappedWatch, 0) == WAIT_OBJECT_0) {
+          shouldScan = true;
+          FindNextChangeNotification(mappedWatch);
+        }
+      } else if (!shouldScan && GetTickCount64() - mappedLastScan >= 10000) {
         shouldScan = true;
-        FindNextChangeNotification(mappedWatch);
       }
-    } else if (!shouldScan && GetTickCount64() - mappedLastScan >= 10000) {
-      shouldScan = true;
+      if (shouldScan) readMappedFolder();
     }
-    if (shouldScan) readMappedFolder();
     for (const auto &entry : mappedItems) items.push_back(entry.path);
   }
   const auto sort = folderMapped && group.sort == Sort::Manual ? Sort::Name : group.sort;
@@ -621,6 +623,30 @@ void Panel::contextMenu(POINT point, bool title) {
         existingBefore.push_back(p);
     }
 
+    size_t anchorSlot = SIZE_MAX;
+    std::wstring watchDir;
+    bool isBoxStorageDir = false;
+    std::vector<std::wstring> baselineEntries;
+    if (!folderView() && !existingBefore.empty()) {
+      const auto &tabItems = manualItems(desktop.groups[index], activeTab);
+      const auto primaryIt = std::find_if(tabItems.begin(), tabItems.end(), [&](const std::wstring &entry) {
+        return samePath(entry, existingBefore.front()) || samePath(entry, displayed[row]);
+      });
+      if (primaryIt != tabItems.end()) anchorSlot = static_cast<size_t>(primaryIt - tabItems.begin());
+      watchDir = quick::normalize(fn::fs::path(existingBefore.front()).parent_path().native());
+      const auto storageDir = boxStorageFolder(desktop.roots);
+      isBoxStorageDir = !watchDir.empty() && !storageDir.empty() && samePath(watchDir, storageDir);
+      if (!isBoxStorageDir && !watchDir.empty() &&
+          std::any_of(existingBefore.begin(), existingBefore.end(), isArchivePath)) {
+        std::error_code ec;
+        const fn::fs::directory_iterator end;
+        for (fn::fs::directory_iterator it(watchDir, ec); !ec && it != end; it.increment(ec)) {
+          const auto full = quick::normalize(it->path().wstring());
+          if (!full.empty()) baselineEntries.push_back(full);
+        }
+      }
+    }
+
     desktop.menuOpen = true;
     ItemMenuResult menuResult;
     try { menuResult = showItemMenu(window, menuPaths, itemPoint, !folderView()); }
@@ -636,8 +662,11 @@ void Panel::contextMenu(POINT point, bool title) {
     } else if (menuResult.invokedShellCommand) {
       if (folderView()) {
         mappedResult = {};
+        mappedLastScan = 0;
         refresh(desktop.groups[index]);
       } else if (!existingBefore.empty()) {
+        desktop.recordStorageActivity(*this, existingBefore, anchorSlot, watchDir, isBoxStorageDir,
+                                      std::move(baselineEntries));
         for (const auto &p : existingBefore) {
           if (std::none_of(desktop.cutPaths.begin(), desktop.cutPaths.end(),
                            [&](const auto &existing) { return samePath(existing, p); })) {
@@ -645,6 +674,7 @@ void Panel::contextMenu(POINT point, bool title) {
           }
         }
         desktop.cleanupMovedCutItems();
+        desktop.syncBoxStorageAdditions(true);
       }
     }
     if (menuResult.shown) return;
@@ -899,6 +929,22 @@ void Panel::contextMenu(POINT point, bool title) {
   }
 }
 
+const wchar_t *ensurePanelListClass(HINSTANCE instance) {
+  WNDCLASSEXW existing{sizeof(existing)};
+  if (GetClassInfoExW(instance, panelListClass, &existing)) return panelListClass;
+  INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
+  InitCommonControlsEx(&controls);
+  WNDCLASSEXW info{sizeof(info)};
+  if (!GetClassInfoExW(nullptr, WC_LISTVIEWW, &info)) return nullptr;
+  info.cbSize = sizeof(info);
+  info.hInstance = instance;
+  info.lpszMenuName = nullptr;
+  info.lpszClassName = panelListClass;
+  info.style &= ~CS_GLOBALCLASS;
+  if (!RegisterClassExW(&info) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
+  return panelListClass;
+}
+
 LRESULT CALLBACK Panel::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
   auto panel = reinterpret_cast<Panel *>(GetWindowLongPtrW(window, GWLP_USERDATA));
   if (message == WM_NCCREATE) {
@@ -911,9 +957,14 @@ LRESULT CALLBACK Panel::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
   try {
     switch (message) {
     case WM_CREATE: {
-      panel->list = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | LVS_ICON |
+      // Explorer enumerates SHELLDLL_DefView descendants matching "SysListView32"
+      // on WM_SETTINGCHANGE(SPI_SETWORKAREA) to offset desktop icon work areas.
+      // Superclassing WC_LISTVIEWW keeps native ListView behavior while avoiding
+      // a "SysListView32" child above Explorer's FolderView.
+      const auto listClass = ensurePanelListClass(desktop.instance);
+      panel->list = listClass ? CreateWindowExW(0, listClass, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | LVS_ICON |
                                        LVS_AUTOARRANGE | LVS_SHAREIMAGELISTS | LVS_SHOWSELALWAYS,
-                                     0, 0, 0, 0, window, nullptr, desktop.instance, nullptr);
+                                     0, 0, 0, 0, window, nullptr, desktop.instance, nullptr) : nullptr;
       panel->toggle = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                      0, 0, 0, 0, window, reinterpret_cast<HMENU>(ToggleGroup), desktop.instance, nullptr);
       for (int i = 0; i < 2; ++i) {

@@ -65,6 +65,7 @@
 namespace desktop_groups::detail {
 constexpr auto receiverClass = L"ShibaKit.DesktopGroups.Receiver";
 constexpr auto panelClass = L"ShibaKit.DesktopGroups.Panel";
+constexpr auto panelListClass = L"ShibaKit.DesktopGroups.ListView";
 constexpr auto tabPreviewClass = L"ShibaKit.DesktopGroups.TabPreview";
 constexpr auto mutexName = L"Local\\ShibaKit.DesktopGroups";
 constexpr auto runKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -629,7 +630,41 @@ public:
   };
   std::shared_ptr<TransferCompletionQueue> completionQueue = std::make_shared<TransferCompletionQueue>();
   std::shared_ptr<std::atomic<int>> inFlightTransfers = std::make_shared<std::atomic<int>>(0);
+  struct StorageActivity {
+    HWND panelWindow = nullptr;
+    size_t tab = 0;
+    size_t anchorSlot = SIZE_MAX;
+    size_t fallbackGroupIndex = SIZE_MAX;
+    std::wstring fallbackGroupName;
+    std::vector<std::wstring> sourcePaths;
+    std::wstring watchDir;
+    bool isBoxStorage = true;
+    std::vector<std::wstring> baselineEntries;
+    std::wstring lastInsertedPath;
+    ULONGLONG startedAt = 0;
+    ULONGLONG lastActivityAt = 0;
+  };
+  struct LastStorageTarget {
+    HWND panelWindow = nullptr;
+    size_t tab = 0;
+    size_t fallbackGroupIndex = SIZE_MAX;
+    std::wstring fallbackGroupName;
+  };
+  HANDLE storageWatch = INVALID_HANDLE_VALUE;
+  std::wstring watchedStorageDir;
+  bool storageSyncRetryNeeded = false;
+  int internalStorageOps = 0;
+  std::vector<StorageActivity> storageActivities;
+  std::optional<LastStorageTarget> lastStorageTarget;
   void recoverOrphanedBoxStorage();
+  void ensureStorageWatch();
+  void closeStorageWatch();
+  void recordStorageActivity(Panel &panel, std::vector<std::wstring> sourcePaths, size_t anchorSlot,
+                             const std::wstring &watchDir, bool isBoxStorage,
+                             std::vector<std::wstring> baselineEntries = {});
+  void syncBoxStorageAdditions(bool forceScan = false);
+  void adjustStorageTargetForRemovedTab(HWND panelWindow, size_t removedTab);
+  void dropStorageTargetForDeletedGroup(HWND panelWindow, size_t deletedIndex);
   void ensureTransferTimer();
   void addSettlePulse(Panel &panel, const std::wstring &storedPath);
   void addOutgoingFarewell(Panel &panel, const std::wstring &removedPath, size_t slotHint, bool isDir);
@@ -654,9 +689,11 @@ public:
         roots(customRoots ? std::move(*customRoots) : desktopRoots()) {
     ensureHiddenBoxStorage(roots);
     recoverOrphanedBoxStorage();
+    ensureStorageWatch();
   }
   ~Desktop() {
     quitting = true;
+    closeStorageWatch();
     previewKeys.reset();
     panels.clear();
     if (window) DestroyWindow(window);
@@ -716,6 +753,7 @@ void setDropEffect(IDataObject *data, const wchar_t *name, DWORD effect);
 std::optional<DWORD> readDropEffect(IDataObject *data, const wchar_t *name);
 std::wstring recycleBinDisplayName();
 std::optional<CLSID> readTargetClsid(IDataObject *data);
+const wchar_t *ensurePanelListClass(HINSTANCE instance);
 bool desktopIconAt(HWND view, POINT point);
 Microsoft::WRL::ComPtr<IDataObject> createDragDataObject(HWND owner, std::span<const std::wstring> paths);
 void attachDragImage(IDataObject *data, HICON icon, SIZE iconSize, POINT iconAnchor,
@@ -723,6 +761,15 @@ void attachDragImage(IDataObject *data, HICON icon, SIZE iconSize, POINT iconAnc
 void setDropDescription(IDataObject *data, DROPIMAGETYPE type, const wchar_t *message = L"",
                         const wchar_t *insert = L"");
 bool itemEditInfo(const std::wstring &path, std::wstring &editText, int &selectLength);
+bool isTransientBoxStorageItem(const std::wstring &path, DWORD attributes);
+bool matchesSourceAffinity(std::wstring_view candidateName, const std::wstring &sourcePath);
+bool isArchivePath(const std::wstring &path);
+
+struct InternalStorageScope {
+  int &depth;
+  explicit InternalStorageScope(int &counter) : depth(counter) { ++depth; }
+  ~InternalStorageScope() { --depth; }
+};
 
 class DropTarget final : public IDropTarget {
   Panel &panel;

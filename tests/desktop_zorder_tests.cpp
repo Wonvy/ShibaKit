@@ -99,6 +99,8 @@ int main() {
     const auto replacement = make(desktop), restored = make(replacement);
     const HWND recovered[]{restored};
     check(lowerDesktopWindows(replacement,recovered) && IsWindowVisible(restored), "new desktop view accepts restored boxes");
+    check(!refreshDesktopWorkArea(nullptr) && !refreshDesktopWorkArea(replacement),
+        "work-area refresh ignores non-Explorer hosts");
     std::cout << "PASS desktop children: no transient topmost, app/preview occlusion, show/hide, coordinates, input ancestry, DPI, recovery\n";
   } catch(const std::exception &error) { std::cerr << error.what() << '\n'; result=1; }
   for(auto item=owned.rbegin();item!=owned.rend();++item) if(IsWindow(*item)) DestroyWindow(*item);

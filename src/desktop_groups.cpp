@@ -21,6 +21,141 @@ bool isPathInGroups(std::span<const Group> groups, const std::wstring &candidate
   }
   return false;
 }
+
+bool allAsciiDigits(std::wstring_view value) {
+  if (value.empty()) return false;
+  for (const wchar_t ch : value) {
+    if (ch < L'0' || ch > L'9') return false;
+  }
+  return true;
+}
+
+bool matchesStemWithCollision(std::wstring_view candidate, std::wstring_view stem) {
+  if (candidate.empty() || stem.empty()) return false;
+  if (candidate == stem) return true;
+  if (candidate.size() <= stem.size() || !candidate.starts_with(stem)) return false;
+  const auto suffix = candidate.substr(stem.size());
+  if (suffix.size() >= 4 && suffix.starts_with(L" (") && suffix.back() == L')') {
+    return allAsciiDigits(suffix.substr(2, suffix.size() - 3));
+  }
+  if (suffix.size() >= 2 && (suffix.front() == L'_' || suffix.front() == L'-')) {
+    return allAsciiDigits(suffix.substr(1));
+  }
+  return false;
+}
+
+bool isStorageFileSettled(const std::wstring &path, DWORD attributes) {
+  if (attributes & FILE_ATTRIBUTE_DIRECTORY) return true;
+  const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle != INVALID_HANDLE_VALUE) {
+    CloseHandle(handle);
+    return true;
+  }
+  if (GetLastError() != ERROR_SHARING_VIOLATION) return true;
+  WIN32_FILE_ATTRIBUTE_DATA info{};
+  if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return false;
+  FILETIME nowFt{};
+  GetSystemTimeAsFileTime(&nowFt);
+  const ULONGLONG nowTicks = (static_cast<ULONGLONG>(nowFt.dwHighDateTime) << 32) | nowFt.dwLowDateTime;
+  const ULONGLONG writeTicks = (static_cast<ULONGLONG>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                               info.ftLastWriteTime.dwLowDateTime;
+  return nowTicks > writeTicks && (nowTicks - writeTicks) >= 20'000'000ULL;
+}
+
+struct ItemLocation {
+  size_t group = 0;
+  size_t tab = 0;
+  size_t slot = SIZE_MAX;
+};
+
+std::optional<ItemLocation> findItemLocation(std::span<const Group> groups, const std::wstring &target) {
+  if (target.empty()) return std::nullopt;
+  for (size_t g = 0; g < groups.size(); ++g) {
+    const auto &group = groups[g];
+    if (group.folder.empty()) {
+      for (size_t i = 0; i < group.paths.size(); ++i) {
+        if (samePath(group.paths[i], target)) return ItemLocation{g, 0, i};
+      }
+    }
+    for (size_t t = 0; t < group.tabs.size(); ++t) {
+      if (!group.tabs[t].folder.empty()) continue;
+      for (size_t i = 0; i < group.tabs[t].paths.size(); ++i) {
+        if (samePath(group.tabs[t].paths[i], target)) return ItemLocation{g, t + 1, i};
+      }
+    }
+  }
+  return std::nullopt;
+}
+}
+
+bool isTransientBoxStorageItem(const std::wstring &path, DWORD attributes) {
+  if (path.empty() || attributes == INVALID_FILE_ATTRIBUTES) return true;
+  if (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_TEMPORARY)) return true;
+  const auto name = fn::fs::path(path).filename().wstring();
+  if (name.empty() || name == L"." || name == L".." || samePath(name, L"desktop.ini")) return true;
+  if (name.starts_with(L"~$") || name.starts_with(L".~lock.")) return true;
+  const auto ext = fn::fs::path(name).extension().wstring();
+  return !_wcsicmp(ext.c_str(), L".tmp") || !_wcsicmp(ext.c_str(), L".part") ||
+         !_wcsicmp(ext.c_str(), L".partial") || !_wcsicmp(ext.c_str(), L".crdownload") ||
+         !_wcsicmp(ext.c_str(), L".opdownload") || !_wcsicmp(ext.c_str(), L".download");
+}
+
+bool isArchivePath(const std::wstring &path) {
+  if (path.empty()) return false;
+  const auto ext = fn::fs::path(path).extension().wstring();
+  if (ext.empty()) return false;
+  static constexpr const wchar_t *archiveExtensions[] = {
+      L".zip", L".rar", L".7z", L".tar", L".gz", L".tgz", L".bz2", L".tbz2",
+      L".xz", L".txz", L".zst", L".tzst", L".cab", L".iso", L".lz", L".lzma",
+      L".arj", L".lzh", L".zipx", L".001"};
+  for (const auto *candidate : archiveExtensions) {
+    if (!_wcsicmp(ext.c_str(), candidate)) return true;
+  }
+  return false;
+}
+
+bool matchesSourceAffinity(std::wstring_view candidateName, const std::wstring &sourcePath) {
+  if (candidateName.empty() || sourcePath.empty()) return false;
+  const auto cand = lowerKey(std::wstring(candidateName));
+  const auto srcName = lowerKey(fn::fs::path(sourcePath).filename().wstring());
+  if (cand.empty() || srcName.empty()) return false;
+
+  std::vector<std::wstring> stems;
+  const auto srcDot = srcName.rfind(L'.');
+  const std::wstring srcExt = (srcDot != std::wstring::npos && srcDot > 0) ? srcName.substr(srcDot) : std::wstring{};
+  if (srcDot != std::wstring::npos && srcDot > 0) {
+    auto stem = srcName.substr(0, srcDot);
+    stems.push_back(stem);
+    if (stem.size() > 4 && stem.ends_with(L".tar")) {
+      stems.push_back(stem.substr(0, stem.size() - 4));
+    } else if (stem.size() > 4 && (stem.ends_with(L".zip") || stem.ends_with(L".rar"))) {
+      stems.push_back(stem.substr(0, stem.size() - 4));
+    } else if (stem.size() > 3 && stem.ends_with(L".7z")) {
+      stems.push_back(stem.substr(0, stem.size() - 3));
+    } else if (const auto partDot = stem.rfind(L'.'); partDot != std::wstring::npos && partDot > 0) {
+      const std::wstring_view partSeg = std::wstring_view(stem).substr(partDot + 1);
+      if (partSeg.size() > 4 && partSeg.starts_with(L"part") && allAsciiDigits(partSeg.substr(4))) {
+        stems.push_back(stem.substr(0, partDot));
+      }
+    }
+  } else {
+    stems.push_back(srcName);
+  }
+
+  for (const auto &stem : stems) {
+    if (matchesStemWithCollision(cand, stem)) return true;
+  }
+  if (const auto candDot = cand.rfind(L'.'); candDot != std::wstring::npos && candDot > 0) {
+    const std::wstring candExt = cand.substr(candDot);
+    if (candExt != srcExt) {
+      const std::wstring_view candStem = std::wstring_view(cand).substr(0, candDot);
+      for (const auto &stem : stems) {
+        if (matchesStemWithCollision(candStem, stem)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 void Desktop::recoverOrphanedBoxStorage() {
@@ -28,8 +163,332 @@ void Desktop::recoverOrphanedBoxStorage() {
     if (!isPathInGroups(groups, item)) restoreBoxItem(roots, item);
   }
 }
+
+void Desktop::closeStorageWatch() {
+  if (storageWatch != INVALID_HANDLE_VALUE) {
+    FindCloseChangeNotification(storageWatch);
+    storageWatch = INVALID_HANDLE_VALUE;
+  }
+  watchedStorageDir.clear();
+}
+
+void Desktop::ensureStorageWatch() {
+  const auto storageDir = boxStorageFolder(roots);
+  if (storageDir.empty() || !PathIsDirectoryW(storageDir.c_str())) {
+    closeStorageWatch();
+    return;
+  }
+  if (storageWatch != INVALID_HANDLE_VALUE && samePath(watchedStorageDir, storageDir)) return;
+  closeStorageWatch();
+  storageWatch = FindFirstChangeNotificationW(
+      storageDir.c_str(), FALSE,
+      FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES);
+  if (storageWatch != INVALID_HANDLE_VALUE) watchedStorageDir = storageDir;
+}
+
+void Desktop::recordStorageActivity(Panel &panel, std::vector<std::wstring> sourcePaths, size_t anchorSlot,
+                                    const std::wstring &watchDir, bool isBoxStorage,
+                                    std::vector<std::wstring> baselineEntries) {
+  if (quitting || panel.folderView() || panel.index >= groups.size()) return;
+  const ULONGLONG now = GetTickCount64();
+  lastStorageTarget = LastStorageTarget{panel.window, panel.activeTab, panel.index, groups[panel.index].name};
+  if (isBoxStorage) ensureStorageWatch();
+  if (watchDir.empty()) return;
+
+  StorageActivity activity;
+  activity.panelWindow = panel.window;
+  activity.tab = panel.activeTab;
+  activity.anchorSlot = anchorSlot;
+  activity.fallbackGroupIndex = panel.index;
+  activity.fallbackGroupName = groups[panel.index].name;
+  activity.sourcePaths = std::move(sourcePaths);
+  activity.watchDir = watchDir;
+  activity.isBoxStorage = isBoxStorage;
+  activity.baselineEntries = std::move(baselineEntries);
+  activity.startedAt = now;
+  activity.lastActivityAt = now;
+  storageActivities.push_back(std::move(activity));
+  if (storageActivities.size() > 16) {
+    storageActivities.erase(storageActivities.begin(),
+                            storageActivities.begin() + static_cast<ptrdiff_t>(storageActivities.size() - 16));
+  }
+}
+
+void Desktop::adjustStorageTargetForRemovedTab(HWND panelWindow, size_t removedTab) {
+  std::erase_if(storageActivities, [&](const StorageActivity &act) {
+    return act.panelWindow == panelWindow && act.tab == removedTab;
+  });
+  for (auto &act : storageActivities) {
+    if (act.panelWindow == panelWindow && act.tab > removedTab) --act.tab;
+  }
+  if (lastStorageTarget && lastStorageTarget->panelWindow == panelWindow) {
+    if (lastStorageTarget->tab == removedTab) lastStorageTarget.reset();
+    else if (lastStorageTarget->tab > removedTab) --lastStorageTarget->tab;
+  }
+}
+
+void Desktop::dropStorageTargetForDeletedGroup(HWND panelWindow, size_t deletedIndex) {
+  std::erase_if(storageActivities, [&](const StorageActivity &act) {
+    return act.panelWindow == panelWindow || act.fallbackGroupIndex == deletedIndex;
+  });
+  for (auto &act : storageActivities) {
+    if (act.fallbackGroupIndex != SIZE_MAX && act.fallbackGroupIndex > deletedIndex) --act.fallbackGroupIndex;
+  }
+  if (lastStorageTarget) {
+    if (lastStorageTarget->panelWindow == panelWindow || lastStorageTarget->fallbackGroupIndex == deletedIndex) {
+      lastStorageTarget.reset();
+    } else if (lastStorageTarget->fallbackGroupIndex != SIZE_MAX &&
+               lastStorageTarget->fallbackGroupIndex > deletedIndex) {
+      --lastStorageTarget->fallbackGroupIndex;
+    }
+  }
+}
+
+void Desktop::syncBoxStorageAdditions(bool forceScan) {
+  if (editing || dragging || menuOpen || quitting || rebuilding || internalStorageOps > 0 ||
+      inFlightTransfers->load() > 0) {
+    return;
+  }
+  {
+    std::lock_guard lock(completionQueue->mutex);
+    if (!completionQueue->items.empty()) return;
+  }
+
+  const ULONGLONG now = GetTickCount64();
+  constexpr ULONGLONG boxStorageActivityTtlMs = 5ULL * 60 * 1000;
+  constexpr ULONGLONG directDesktopActivityTtlMs = 60ULL * 1000;
+  std::erase_if(storageActivities, [&](const StorageActivity &act) {
+    const ULONGLONG ttl = act.isBoxStorage ? boxStorageActivityTtlMs : directDesktopActivityTtlMs;
+    return now > act.lastActivityAt && (now - act.lastActivityAt) > ttl;
+  });
+
+  const auto storageDir = boxStorageFolder(roots);
+  const bool storageExists = !storageDir.empty() && PathIsDirectoryW(storageDir.c_str()) != FALSE;
+  if (storageExists) {
+    const bool hadWatch = storageWatch != INVALID_HANDLE_VALUE && samePath(watchedStorageDir, storageDir);
+    ensureStorageWatch();
+    if (!hadWatch && storageWatch != INVALID_HANDLE_VALUE) forceScan = true;
+  } else {
+    closeStorageWatch();
+  }
+
+  bool scanBoxStorage = storageExists && (forceScan || storageSyncRetryNeeded);
+  if (storageExists && storageWatch != INVALID_HANDLE_VALUE) {
+    for (int drain = 0; drain < 8 && WaitForSingleObject(storageWatch, 0) == WAIT_OBJECT_0; ++drain) {
+      scanBoxStorage = true;
+      if (!FindNextChangeNotification(storageWatch)) {
+        closeStorageWatch();
+        ensureStorageWatch();
+        break;
+      }
+    }
+  }
+
+  const bool hasDirectDesktopActivities = std::any_of(storageActivities.begin(), storageActivities.end(),
+      [](const StorageActivity &act) { return !act.isBoxStorage && !act.watchDir.empty(); });
+  if (!scanBoxStorage && !hasDirectDesktopActivities) return;
+
+  InternalStorageScope storageGuard(internalStorageOps);
+  storageSyncRetryNeeded = false;
+
+  auto changed = groups;
+  const auto resolveManualFallback = [&](HWND panelWindow, size_t tab, size_t fallbackGroupIndex,
+                                         const std::wstring &fallbackGroupName, size_t slotHint) -> std::optional<ItemLocation> {
+    size_t groupIndex = SIZE_MAX;
+    if (auto *p = panelForWindow(panelWindow); p && p->index < changed.size()) {
+      groupIndex = p->index;
+    } else if (fallbackGroupIndex < changed.size() && changed[fallbackGroupIndex].name == fallbackGroupName) {
+      groupIndex = fallbackGroupIndex;
+    }
+    if (groupIndex == SIZE_MAX) return std::nullopt;
+    if (tab <= changed[groupIndex].tabs.size() && folderForTab(changed[groupIndex], tab).empty()) {
+      return ItemLocation{groupIndex, tab, slotHint};
+    }
+    if (changed[groupIndex].folder.empty()) return ItemLocation{groupIndex, 0, SIZE_MAX};
+    return std::nullopt;
+  };
+
+  const auto resolveActivityTarget = [&](const StorageActivity &act) -> std::optional<ItemLocation> {
+    if (!act.lastInsertedPath.empty()) {
+      if (const auto loc = findItemLocation(changed, act.lastInsertedPath)) {
+        return ItemLocation{loc->group, loc->tab, loc->slot + 1};
+      }
+    }
+    for (const auto &src : act.sourcePaths) {
+      if (const auto loc = findItemLocation(changed, src)) {
+        return ItemLocation{loc->group, loc->tab, loc->slot + 1};
+      }
+    }
+    return resolveManualFallback(act.panelWindow, act.tab, act.fallbackGroupIndex, act.fallbackGroupName, act.anchorSlot);
+  };
+
+  const auto chooseTargetForBoxStorage = [&](const std::wstring &candidateName,
+                                             StorageActivity *&matchedActivity) -> std::optional<ItemLocation> {
+    matchedActivity = nullptr;
+    for (auto it = storageActivities.rbegin(); it != storageActivities.rend(); ++it) {
+      if (!it->isBoxStorage) continue;
+      const bool affinity = std::any_of(it->sourcePaths.begin(), it->sourcePaths.end(), [&](const std::wstring &src) {
+        return matchesSourceAffinity(candidateName, src);
+      });
+      if (!affinity) continue;
+      if (const auto loc = resolveActivityTarget(*it)) {
+        matchedActivity = &(*it);
+        return loc;
+      }
+    }
+    for (auto it = storageActivities.rbegin(); it != storageActivities.rend(); ++it) {
+      if (!it->isBoxStorage) continue;
+      if (const auto loc = resolveActivityTarget(*it)) {
+        matchedActivity = &(*it);
+        return loc;
+      }
+    }
+    if (lastStorageTarget) {
+      if (const auto loc = resolveManualFallback(lastStorageTarget->panelWindow, lastStorageTarget->tab,
+                                                 lastStorageTarget->fallbackGroupIndex,
+                                                 lastStorageTarget->fallbackGroupName, SIZE_MAX)) {
+        return loc;
+      }
+    }
+    for (size_t g = 0; g < changed.size(); ++g) {
+      if (changed[g].folder.empty()) return ItemLocation{g, 0, SIZE_MAX};
+      for (size_t t = 0; t < changed[g].tabs.size(); ++t) {
+        if (changed[g].tabs[t].folder.empty()) return ItemLocation{g, t + 1, SIZE_MAX};
+      }
+    }
+    return std::nullopt;
+  };
+
+  struct AdoptedEntry {
+    size_t group = 0;
+    size_t tab = 0;
+    std::wstring path;
+  };
+  std::vector<AdoptedEntry> adopted;
+
+  const auto insertAdoptedPath = [&](const ItemLocation &target, const std::wstring &storedPath,
+                                     StorageActivity *matchedActivity) -> bool {
+    if (!addItem(changed, target.group, storedPath, target.tab)) return false;
+    if (changed[target.group].sort == Sort::Manual && target.slot != SIZE_MAX) {
+      auto &items = manualItems(changed[target.group], target.tab);
+      if (!items.empty()) {
+        const size_t from = items.size() - 1;
+        const size_t to = std::min(target.slot, from);
+        if (to < from) std::rotate(items.begin() + static_cast<ptrdiff_t>(to),
+                                   items.begin() + static_cast<ptrdiff_t>(from),
+                                   items.begin() + static_cast<ptrdiff_t>(from + 1));
+      }
+    }
+    if (matchedActivity) {
+      matchedActivity->lastInsertedPath = storedPath;
+      matchedActivity->lastActivityAt = now;
+    }
+    adopted.push_back({target.group, target.tab, storedPath});
+    return true;
+  };
+
+  if (scanBoxStorage) {
+    struct Candidate {
+      std::wstring path;
+      std::wstring name;
+      bool isDir = false;
+    };
+    std::vector<Candidate> candidates;
+    for (const auto &item : listBoxStorageItems(roots)) {
+      if (isPathInGroups(changed, item)) continue;
+      const DWORD attrs = GetFileAttributesW(item.c_str());
+      if (isTransientBoxStorageItem(item, attrs)) continue;
+      if (!isStorageFileSettled(item, attrs)) {
+        storageSyncRetryNeeded = true;
+        continue;
+      }
+      candidates.push_back({item, fn::fs::path(item).filename().wstring(), (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0});
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+      if (a.isDir != b.isDir) return a.isDir;
+      const int cmp = StrCmpLogicalW(a.name.c_str(), b.name.c_str());
+      return cmp != 0 ? cmp < 0 : a.path < b.path;
+    });
+    for (const auto &cand : candidates) {
+      StorageActivity *matchedActivity = nullptr;
+      const auto target = chooseTargetForBoxStorage(cand.name, matchedActivity);
+      if (!target) {
+        restoreBoxItem(roots, cand.path);
+        continue;
+      }
+      insertAdoptedPath(*target, cand.path, matchedActivity);
+    }
+  }
+
+  if (hasDirectDesktopActivities) {
+    for (auto &act : storageActivities) {
+      if (act.isBoxStorage || act.watchDir.empty()) continue;
+      const bool hasArchiveSource = std::any_of(act.sourcePaths.begin(), act.sourcePaths.end(), isArchivePath);
+      if (!hasArchiveSource) continue;
+      if (!resolveActivityTarget(act)) continue;
+
+      std::vector<std::pair<std::wstring, bool>> matchingDirect;
+      std::error_code ec;
+      const fn::fs::directory_iterator end;
+      for (fn::fs::directory_iterator it(act.watchDir, ec); !ec && it != end; it.increment(ec)) {
+        const auto full = quick::normalize(it->path().wstring());
+        if (full.empty() || (!storageDir.empty() && samePath(full, storageDir)) || isPathInGroups(changed, full)) continue;
+        if (std::any_of(act.baselineEntries.begin(), act.baselineEntries.end(),
+                        [&](const std::wstring &base) { return samePath(base, full); })) {
+          continue;
+        }
+        const DWORD attrs = GetFileAttributesW(full.c_str());
+        if (isTransientBoxStorageItem(full, attrs)) continue;
+        const auto name = it->path().filename().wstring();
+        const bool affinity = std::any_of(act.sourcePaths.begin(), act.sourcePaths.end(), [&](const std::wstring &src) {
+          return isArchivePath(src) && matchesSourceAffinity(name, src);
+        });
+        if (!affinity) continue;
+        if (!isStorageFileSettled(full, attrs)) {
+          storageSyncRetryNeeded = true;
+          continue;
+        }
+        matchingDirect.push_back({full, (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0});
+      }
+      std::stable_sort(matchingDirect.begin(), matchingDirect.end(), [](const auto &a, const auto &b) {
+        if (a.second != b.second) return a.second;
+        return StrCmpLogicalW(a.first.c_str(), b.first.c_str()) < 0;
+      });
+      for (const auto &[full, isDir] : matchingDirect) {
+        const auto target = resolveActivityTarget(act);
+        if (!target) break;
+        const auto stored = storeBoxItem(roots, full);
+        if (stored.empty()) {
+          storageSyncRetryNeeded = true;
+          continue;
+        }
+        ensureStorageWatch();
+        insertAdoptedPath(*target, stored, &act);
+      }
+    }
+  }
+
+  if (adopted.empty()) return;
+  const size_t ownerGroup = adopted.front().group;
+  const HWND targetOwner = (ownerGroup < panels.size() && panels[ownerGroup]) ? panels[ownerGroup]->window : window;
+  if (!commit(std::move(changed), targetOwner, false)) return;
+  for (size_t i = 0; i < panels.size() && i < groups.size(); ++i) {
+    for (const auto &entry : adopted) {
+      panels[i]->shellInfoCache.erase(entry.path);
+      panels[i]->thumbnailCache.erase(entry.path);
+    }
+    panels[i]->refresh(groups[i]);
+  }
+  for (const auto &entry : adopted) {
+    if (entry.group < panels.size() && panels[entry.group] && panels[entry.group]->activeTab == entry.tab) {
+      addSettlePulse(*panels[entry.group], entry.path);
+    }
+  }
+}
+
 bool Desktop::assign(Panel &panel, std::span<const std::wstring> paths, POINT point, bool fromExplorer) {
   if (editing || quitting || panel.folderView()) return false;
+  InternalStorageScope storageGuard(internalStorageOps);
   auto changed = groups;
   BoxFileMoves moves(roots, panel.window, paths.size());
   bool rejected = false, moveFailed = false, accepted = false, updated = false;
@@ -101,6 +560,7 @@ bool Desktop::assign(Panel &panel, std::span<const std::wstring> paths, POINT po
   if (rejected || moveFailed) PostMessageW(panel.window, rejectedMessage, moveFailed, 0);
   if (updated && !commit(std::move(changed), panel.window)) return false;
   moves.keep();
+  ensureStorageWatch();
   if (!pulseAdded.empty()) {
     panel.refresh(groups[panel.index]);
     for (const auto &added : pulseAdded) addSettlePulse(panel, added);
@@ -241,8 +701,10 @@ void Desktop::pasteIntoPanel(Panel &panel) {
     return;
   }
 
+  InternalStorageScope storageGuard(internalStorageOps);
   const auto saved = saveClipboardImageToBox(roots, prefix);
   if (saved.empty()) return;
+  ensureStorageWatch();
   auto changed = groups;
   if (addItem(changed, panel.index, saved, panel.activeTab) && commit(std::move(changed), panel.window, false)) {
     panel.refresh(groups[panel.index]);
@@ -373,9 +835,11 @@ void Desktop::createNewItemInPanel(Panel &panel, bool isFolder) {
     return;
   }
 
+  InternalStorageScope storageGuard(internalStorageOps);
   const auto created = isFolder ? createNewFolderInBox(roots, baseName)
                                 : createNewTextFileInBox(roots, baseName + L".txt");
   if (created.empty()) return;
+  ensureStorageWatch();
   auto changed = groups;
   if (addItem(changed, panel.index, created, panel.activeTab) && commit(std::move(changed), panel.window, false)) {
     panel.refresh(groups[panel.index]);
@@ -499,6 +963,7 @@ void Desktop::applyAutoRules() {
   }
 
   if (matches.empty()) return;
+  InternalStorageScope storageGuard(internalStorageOps);
   auto changed = groups;
   BoxFileMoves moves(roots, window, matches.size());
   bool anyAdded = false;
@@ -509,6 +974,7 @@ void Desktop::applyAutoRules() {
   }
   if (anyAdded && commit(std::move(changed), window)) {
     moves.keep();
+    ensureStorageWatch();
   }
 }
 
@@ -607,11 +1073,17 @@ void Desktop::importBackup(HWND owner) {
   const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> storage(raw, CoTaskMemFree);
   if (quitting) return;
   try {
+    InternalStorageScope storageGuard(internalStorageOps);
     auto layout = importDesktopBackup(raw);
     for (const auto &item : listBoxStorageItems(roots)) {
       if (!isPathInGroups(layout.groups, item)) restoreBoxItem(roots, item);
     }
     groups = std::move(layout.groups);
+    storageActivities.clear();
+    lastStorageTarget.reset();
+    storageSyncRetryNeeded = false;
+    closeStorageWatch();
+    ensureStorageWatch();
     invalidateWallpaperBackdrop();
     theme.reset(ui::configuredTheme());
     if (!previewingAppearance) style = configuredAppearance();
@@ -853,9 +1325,17 @@ LRESULT CALLBACK Desktop::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
         for (const auto &panel : desktop->panels) panel->applyThumbnails();
         desktop->locateSearch();
         const auto now = GetTickCount64();
-        if (!desktop->editing && !desktop->dragging && !desktop->menuOpen &&
-            !desktop->cutPaths.empty()) {
-          desktop->cleanupMovedCutItems();
+        if (!desktop->editing && !desktop->dragging && !desktop->menuOpen) {
+          if (!desktop->cutPaths.empty()) desktop->cleanupMovedCutItems();
+          desktop->syncBoxStorageAdditions();
+          for (const auto &panel : desktop->panels) {
+            if (panel->movingOrSizing || !panel->folderView() || panel->collapsed()) continue;
+            const bool ready = panel->mappedResult.valid() &&
+                panel->mappedResult.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+            const bool changed = !panel->mappedResult.valid() && panel->mappedWatch != INVALID_HANDLE_VALUE &&
+                WaitForSingleObject(panel->mappedWatch, 0) == WAIT_OBJECT_0;
+            if (ready || changed) panel->refresh(desktop->groups[panel->index]);
+          }
         }
         if (!desktop->editing && !desktop->dragging && !desktop->menuOpen &&
             now - desktop->lastFolderRefresh > 2000) {
@@ -865,6 +1345,7 @@ LRESULT CALLBACK Desktop::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
             if (!panel->movingOrSizing && panel->folderView() && !panel->collapsed())
               panel->refresh(desktop->groups[panel->index]);
           desktop->cleanupMovedCutItems();
+          desktop->syncBoxStorageAdditions();
           desktop->applyAutoRules();
         }
       }
@@ -1072,7 +1553,7 @@ int run(HINSTANCE instance, bool manage, bool create, bool delegated) {
         manager.lpfnWndProc = Desktop::proc;
         manager.lpszClassName = receiverClass;
         panel.style = CS_DBLCLKS;
-        if (!RegisterClassW(&panel) || !RegisterClassW(&manager)) throw 0;
+        if (!RegisterClassW(&panel) || !RegisterClassW(&manager) || !ensurePanelListClass(instance)) throw 0;
 #ifdef SHIBAKIT_WINUI
         winui::Runtime xaml;
 #endif

@@ -1,9 +1,13 @@
 #include "desktop_groups_item_menu.h"
+#include "desktop_groups_model.h"
 #include "language.h"
 #include <commctrl.h>
+#include <filesystem>
 #include <memory>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
+#include <string>
 #include <vector>
 #include <wrl/client.h>
 
@@ -136,15 +140,31 @@ ItemMenuResult showItemMenu(HWND owner, std::span<const std::wstring> paths, POI
       outcome.deleteItem = true;
       outcome.permanentDelete = extended || (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     } else {
+      std::wstring directoryW;
+      std::string directoryA;
+      if (!paths.empty() && !isDesktopShellItem(paths.front())) {
+        const auto parent = std::filesystem::path(paths.front()).parent_path().native();
+        if (!parent.empty() && PathIsDirectoryW(parent.c_str())) {
+          directoryW = parent;
+          const int bytes = WideCharToMultiByte(CP_ACP, 0, directoryW.c_str(), -1, nullptr, 0, nullptr, nullptr);
+          if (bytes > 1) {
+            directoryA.resize(static_cast<size_t>(bytes));
+            if (WideCharToMultiByte(CP_ACP, 0, directoryW.c_str(), -1, directoryA.data(), bytes, nullptr, nullptr) <= 0)
+              directoryA.clear();
+          }
+        }
+      }
       CMINVOKECOMMANDINFOEX invoke{sizeof(invoke)};
       invoke.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
       invoke.hwnd = owner;
       invoke.lpVerb = MAKEINTRESOURCEA(offset);
       invoke.lpVerbW = MAKEINTRESOURCEW(offset);
+      if (!directoryW.empty()) invoke.lpDirectoryW = directoryW.c_str();
+      if (!directoryA.empty()) invoke.lpDirectory = directoryA.c_str();
       invoke.nShow = SW_SHOWNORMAL;
       invoke.ptInvoke = point;
-      if (SUCCEEDED(shell->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO *>(&invoke))))
-        outcome.invokedShellCommand = true;
+      shell->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO *>(&invoke));
+      outcome.invokedShellCommand = true;
     }
   }
   return outcome;
